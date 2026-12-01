@@ -5,15 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Any, Callable
 import warnings
 
 import numpy as np
 from PIL import Image
 
-from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
-from .blood_cell_detection import load_detector_passport
+from forensics_app.core import DocumentSnapshot, ImageDocument, MODEL_CACHE
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+from forensics_app.ui.passport_viewer import show_passport_window
+from .base import ForensicsTool, LegendItem, ToolResult
+from .blood_cell_detection import detector_passport_path, load_detector_passport
 from .model_classification import MODEL_FOLDER
 
 SEGMENTER_SUFFIX = ".pt"
@@ -152,126 +154,183 @@ def draw_overlay(image: Image.Image, prediction: np.ndarray, ground_truth: np.nd
     return Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8))
 
 
-class _FoodSegmentationDialog(simpledialog.Dialog):
-    def __init__(self, parent: tk.Misc, models: list[Path], mask_path: Path | None) -> None:
-        self.models = models
-        self.mask_path = mask_path
-        self.result: tuple[Path, float, Path | None] | None = None
-        super().__init__(parent, title="Food segmentation (trained U-Net)")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        passport = load_detector_passport(self.models[0]) or {}
-        self.model_name = tk.StringVar(value=self.models[0].name)
-        self.threshold = tk.StringVar(value=str(passport.get("threshold", DEFAULT_THRESHOLD)))
-        self.mask = tk.StringVar(value=str(self.mask_path) if self.mask_path else "")
-
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        ttk.Label(frame, text="Segmenter from models/:").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        model = ttk.Combobox(
-            frame, textvariable=self.model_name, values=[path.name for path in self.models],
-            state="readonly", width=38,
-        )
-        model.grid(row=0, column=1, columnspan=2, sticky="we", pady=(0, 8))
-
-        ttk.Label(frame, text="Food probability threshold (0-1):").grid(row=1, column=0, sticky="w", padx=(0, 10))
-        ttk.Entry(frame, textvariable=self.threshold, width=10).grid(row=1, column=1, sticky="w", pady=(0, 8))
-
-        ttk.Label(frame, text="Ground-truth mask:").grid(row=2, column=0, sticky="w", padx=(0, 10))
-        ttk.Entry(frame, textvariable=self.mask, width=38).grid(row=2, column=1, sticky="we")
-        ttk.Button(frame, text="Browse...", command=self._browse).grid(row=2, column=2, padx=(6, 0))
-        ttk.Label(
-            frame, text="Class-index mask (TrayDataset yTest). Leave empty to show the prediction only.",
-            foreground="gray",
-        ).grid(row=3, column=1, columnspan=2, sticky="w")
-        return model
-
-    def _browse(self) -> None:
-        initial = Path(self.mask.get()).parent if self.mask.get() else None
-        path = filedialog.askopenfilename(
-            parent=self, title="Ground-truth mask",
-            initialdir=str(initial) if initial and initial.is_dir() else None,
-            filetypes=[("Masks", " ".join(f"*{suffix}" for suffix in MASK_SUFFIXES)), ("All files", "*.*")],
-        )
-        if path:
-            self.mask.set(path)
-
-    def validate(self) -> bool:
-        try:
-            threshold = float(self.threshold.get())
-            if not 0 < threshold < 1:
-                raise ValueError
-        except ValueError:
-            messagebox.showinfo("Invalid input", "The threshold must be in (0, 1).", parent=self)
-            return False
-        mask = self.mask.get().strip()
-        if mask and not Path(mask).is_file():
-            messagebox.showinfo("Invalid input", f"Mask file not found:\n{mask}", parent=self)
-            return False
-        return True
-
-    def apply(self) -> None:
-        mask = self.mask.get().strip()
-        self.result = (
-            next(path for path in self.models if path.name == self.model_name.get()),
-            float(self.threshold.get()),
-            Path(mask) if mask else None,
-        )
-
-
 class FoodSegmentationTool(ForensicsTool):
     tool_id = "food_segmentation"
-    title = "Trained U-Net: food segmentation"
-    category = "Deep learning"
+    title = "Food segmentation (U-Net vs GT)"
+    category = "Deep Learning & Vision-Language"
     description = (
         "Segment the food on a tray with the U-Net trained on TrayDataset (models/*.pt with a "
         "segmentation passport) and compare it pixel by pixel with a ground-truth mask."
     )
     requires_image = True
+    tool_kind = "overlay"
+    keywords = (
+        "food",
+        "segmentation",
+        "u-net",
+        "unet",
+        "mask",
+        "dice",
+        "iou",
+        "ground truth",
+        "pytorch",
+        "deep learning",
+    )
+    is_heavy = True
+    supports_async = True
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
-        if document.current is None:
-            return ToolResult(message="Open an image before running segmentation.")
-
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> dict[str, Any] | None:
         models = available_segmenters()
         if not models:
-            return ToolResult(message=(
+            raise RuntimeError(
                 f"No segmentation model found in {MODEL_FOLDER}. Train it with "
                 "notebooks/unet_tray_food_segmentation.ipynb and copy unet_tray_traced.pt plus its "
                 "_passport.json (task: segmentation) there."
-            ))
+            )
 
-        dialog = _FoodSegmentationDialog(parent, models, default_mask_path(document.path))
+        model_by_name = {path.name: path for path in models}
+        first_passport = load_detector_passport(models[0]) or {}
+        default_threshold = float(first_passport.get("threshold", DEFAULT_THRESHOLD))
+        initial_mask = default_mask_path(document.path)
+
+        fields = [
+            FieldSpec(
+                "model_name",
+                "Segmenter from models/",
+                "choice",
+                default=models[0].name,
+                choices=tuple(path.name for path in models),
+                width=40,
+            ),
+            FieldSpec(
+                "threshold",
+                "Food probability threshold",
+                "float",
+                default=default_threshold,
+                min_val=0.0,
+                max_val=1.0,
+                exclusive_min=True,
+                exclusive_max=True,
+                hint="Probability cutoff strictly inside (0.0, 1.0).",
+            ),
+            FieldSpec(
+                "mask_path",
+                "Ground-truth mask",
+                "file",
+                default=str(initial_mask) if initial_mask else "",
+                required=False,
+                must_exist=True,
+                filetypes=[
+                    ("Masks", " ".join(f"*{suffix}" for suffix in MASK_SUFFIXES)),
+                    ("All files", "*.*"),
+                ],
+                hint="Class-index mask (TrayDataset yTest). Leave empty to show predictions only.",
+            ),
+        ]
+
+        extra_buttons: list[tuple[str, Callable[[dict[str, Any]], None]]] = []
+        if any(load_detector_passport(path) is not None for path in models):
+            def _view_passport(raw_values: dict[str, Any]) -> None:
+                selected = str(raw_values.get("model_name", "")).strip()
+                weights_path = model_by_name.get(selected)
+                if weights_path is None:
+                    raise ValueError("Select a segmenter first.")
+                passport = load_detector_passport(weights_path)
+                if passport is None:
+                    raise ValueError(f"No model passport found for {weights_path.name}.")
+                show_passport_window(parent, detector_passport_path(weights_path).name, passport)
+
+            extra_buttons.append(("View Model Passport", _view_passport))
+
+        dialog = ToolFormDialog(
+            parent,
+            title=self.title,
+            fields=fields,
+            description=self.description,
+            submit_label="Segment",
+            extra_buttons=extra_buttons,
+        )
         if dialog.result is None:
             return None
-        weights_path, threshold, mask_path = dialog.result
 
-        passport = load_detector_passport(weights_path) or {}
-        input_size = tuple(int(value) for value in passport.get("input_size", DEFAULT_INPUT_SIZE))
-        first_food_class = int(passport.get("first_food_class", DEFAULT_FIRST_FOOD_CLASS))
+        mask_text = str(dialog.result["mask_path"]).strip()
+        return {
+            "weights_path": model_by_name[dialog.result["model_name"]],
+            "threshold": float(dialog.result["threshold"]),
+            "mask_path": Path(mask_text) if mask_text else None,
+        }
+
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        if document.current is None:
+            return ToolResult(
+                message="Open an image before running segmentation.",
+                output_kind="overlay",
+            )
+
+        weights_path = Path(params["weights_path"])
+        threshold = float(params["threshold"])
+        raw_mask = params.get("mask_path")
+        mask_path = Path(raw_mask) if raw_mask else None
+
+        if progress:
+            progress("Loading segmenter passport…", 0.15)
+        passport = load_detector_passport(weights_path)
+        passport_data = passport or {}
+        passport_name = detector_passport_path(weights_path).name if passport is not None else None
+        input_size = tuple(int(value) for value in passport_data.get("input_size", DEFAULT_INPUT_SIZE))
+        first_food_class = int(passport_data.get("first_food_class", DEFAULT_FIRST_FOOD_CLASS))
+
+        if progress:
+            progress(f"Loading {weights_path.name}…", 0.35)
+        model = MODEL_CACHE.get_or_load(
+            ("unet_segmenter", str(weights_path)),
+            lambda: load_segmenter(weights_path),
+        )
+
+        if progress:
+            progress("Running U-Net segmentation…", 0.65)
         image = document.current.convert("RGB")
-
-        probability = predict_food_probability(load_segmenter(weights_path), image, input_size)
+        probability = predict_food_probability(model, image, input_size)
         prediction = probability > threshold
+
+        if progress:
+            progress("Rendering segmentation overlay…", 0.85)
         ground_truth = read_food_mask(mask_path, image.size, first_food_class) if mask_path else None
         output = draw_overlay(image, prediction, ground_truth)
 
-        details: dict[str, object] = {
+        details: dict[str, Any] = {
             "Segmenter": weights_path.name,
             "Network input (H x W)": f"{input_size[0]} x {input_size[1]}",
             "Threshold": threshold,
             "Predicted food pixels": f"{prediction.mean():.1%}",
         }
-        metrics = passport.get("test_metrics")
+        metrics = passport_data.get("test_metrics")
         if isinstance(metrics, dict) and "dice_mean" in metrics:
             details["Segmenter test Dice"] = f"{float(metrics['dice_mean']):.3f}"
 
         if ground_truth is None:
+            if progress:
+                progress("Segmentation complete.", 1.0)
             return ToolResult(
                 image=output,
-                message=f"Predicted food (orange) covers {prediction.mean():.1%} of the image. No ground-truth mask selected.",
+                message=(
+                    f"Predicted food (orange) covers {prediction.mean():.1%} of the image. "
+                    "No ground-truth mask selected."
+                ),
                 details=details,
+                output_kind="overlay",
+                highlights={
+                    "Food Area": f"{prediction.mean():.1%}",
+                    "Threshold": f"{threshold:g}",
+                },
+                legend=(LegendItem("Predicted food", "#FF8C00"),),
+                passport=passport,
+                passport_name=passport_name,
             )
 
         scores = compare_masks(prediction, ground_truth)
@@ -287,6 +346,9 @@ class FoodSegmentationTool(ForensicsTool):
             "False positive pixels (red)": scores.false_positives,
             "False negative pixels (blue)": scores.false_negatives,
         })
+
+        if progress:
+            progress("Segmentation complete.", 1.0)
         return ToolResult(
             image=output,
             message=(
@@ -294,4 +356,24 @@ class FoodSegmentationTool(ForensicsTool):
                 "that is not food; blue: food the network missed."
             ),
             details=details,
+            output_kind="overlay",
+            highlights={
+                "Dice": f"{scores.dice:.3f}",
+                "IoU": f"{scores.iou:.3f}",
+                "Food Area": f"{prediction.mean():.1%}",
+                "GT Area": f"{ground_truth.mean():.1%}",
+            },
+            legend=(
+                LegendItem("True positive", "#00AA00"),
+                LegendItem("False positive", "#DC1E1E"),
+                LegendItem("False negative", "#143CDC"),
+            ),
+            passport=passport,
+            passport_name=passport_name,
         )
+
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)
