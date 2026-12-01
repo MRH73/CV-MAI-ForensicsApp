@@ -1,0 +1,82 @@
+{
+  "model_name": "InceptionV3 ImageNet transfer learning on CIFAR-10",
+  "architecture": "inception_v3_imagenet_transfer_cifar10_v1",
+  "backbone": "InceptionV3",
+  "initial_weights": "ImageNet",
+  "dataset": "CIFAR-10 (tensorflow.keras.datasets.cifar10)",
+  "sample_size": {
+    "training": 1000,
+    "validation": 200,
+    "test": 500,
+    "sampling": "seeded stratified subset; equal examples per class"
+  },
+  "class_names": [
+    "airplane",
+    "automobile",
+    "bird",
+    "cat",
+    "deer",
+    "dog",
+    "frog",
+    "horse",
+    "ship",
+    "truck"
+  ],
+  "input_size": [
+    299,
+    299
+  ],
+  "color_mode": "RGB",
+  "preprocessing": {
+    "mode": "inception_v3_preprocess_input",
+    "instructions": "Resize RGB images to 299x299 and apply tensorflow.keras.applications.inception_v3.preprocess_input (scales pixels to [-1, 1])."
+  },
+  "training": {
+    "method": "transfer learning followed by fine-tuning",
+    "head_epochs_requested": 1,
+    "fine_tune_epochs_requested": 1,
+    "batch_size": 32,
+    "head_optimizer": "Adam",
+    "head_learning_rate": 0.001,
+    "fine_tune_learning_rate": 1e-05,
+    "loss": "sparse_categorical_crossentropy",
+    "metrics": [
+      "accuracy"
+    ],
+    "seed": 42,
+    "test_accuracy": 0.7519999742507935,
+    "test_loss": 0.882953941822052
+  },
+  "training_history": {
+    "head_accuracy": [
+      0.4129999876022339
+    ],
+    "head_loss": [
+      1.7654635906219482
+    ],
+    "head_val_accuracy": [
+      0.6899999976158142
+    ],
+    "head_val_loss": [
+      1.0871256589889526
+    ],
+    "head_learning_rate": [
+      0.0010000000474974513
+    ],
+    "fine_tuning_accuracy": [
+      0.7440000176429749
+    ],
+    "fine_tuning_loss": [
+      0.9383887648582458
+    ],
+    "fine_tuning_val_accuracy": [
+      0.8149999976158142
+    ],
+    "fine_tuning_val_loss": [
+      0.8220348358154297
+    ],
+    "fine_tuning_learning_rate": [
+      9.999999747378752e-06
+    ]
+  }
+}

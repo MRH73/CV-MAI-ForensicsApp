@@ -1,0 +1,36 @@
+{
+  "model_name": "U-Net food segmentation (food / not food)",
+  "task": "segmentation",
+  "architecture": "U-Net (base 16 channels, 3 downsamplings, 1 output logit per pixel)",
+  "framework": "torch 2 (TorchScript trace)",
+  "initial_weights": "random initialization (from scratch)",
+  "dataset": "TrayDataset (Kaggle thezaza102/tray-food-segmentation)",
+  "dataset_url": "https://www.kaggle.com/datasets/thezaza102/tray-food-segmentation",
+  "class_names": [
+    "not food",
+    "food"
+  ],
+  "first_food_class": 5,
+  "input_size": [
+    128,
+    208
+  ],
+  "color_mode": "RGB",
+  "normalization": "RGB / 255",
+  "threshold": 0.5,
+  "training": {
+    "epochs": 15,
+    "batch_size": 16,
+    "optimizer": "Adam, lr 1e-3",
+    "loss": "BCE + (1 - soft Dice)",
+    "augmentation": "horizontal flip (p = 0.5)",
+    "notebook": "notebooks/unet_tray_food_segmentation.ipynb"
+  },
+  "val_dice": 0.959,
+  "test_metrics": {
+    "dice_mean": 0.926,
+    "dice_std": 0.059,
+    "n_images": 8,
+    "resolution": "128 x 208"
+  }
+}

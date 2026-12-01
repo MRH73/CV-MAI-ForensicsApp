@@ -1,0 +1,25 @@
+{
+  "model_name": "YOLO11n blood cell detector (PC, RBC, WBC)",
+  "task": "detection",
+  "architecture": "yolo11n",
+  "framework": "ultralytics 8.4.216",
+  "initial_weights": "yolo11n.yaml (from scratch)",
+  "dataset": "Roboflow blood-cell-st9na v1 (CC BY 4.0)",
+  "dataset_url": "https://universe.roboflow.com/tumor-4iauk/blood-cell-st9na",
+  "class_names": [
+    "PC",
+    "RBC",
+    "WBC"
+  ],
+  "input_size": [
+    640,
+    640
+  ],
+  "color_mode": "RGB",
+  "training": {
+    "epochs": 50,
+    "batch_size": 16,
+    "image_size": 640,
+    "run": "blood_cells_yolo11n_scratch_50e"
+  }
+}
