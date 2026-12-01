@@ -130,7 +130,10 @@ class ImageDocument:
     def history_entries(self) -> tuple[tuple[int, str, bool], ...]:
         if not self.is_loaded:
             return ()
-        return tuple([(state, label, False) for state, label in self._undo_meta] + [(self._state_id, self._current_label, True)] + [(state, label, False) for state, label in reversed(self._redo_meta)])
+        states = ([(label, False) for _, label in self._undo_meta]
+                  + [(self._current_label, True)]
+                  + [(label, False) for _, label in reversed(self._redo_meta)])
+        return tuple((index, label, is_current) for index, (label, is_current) in enumerate(states))
 
     def jump_to(self, index: int) -> bool:
         entries = self.history_entries()

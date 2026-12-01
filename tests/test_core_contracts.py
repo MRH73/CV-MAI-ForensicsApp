@@ -72,6 +72,29 @@ class CoreContractsTests(unittest.TestCase):
         self.assertFalse(d.jump_to(2))
         self.assertFalse(d.jump_to(99))
 
+    def test_history_indices_drive_jump_after_trim_and_reset(self):
+        trimmed = self.document(2)
+        for i in range(1, 4):
+            trimmed.apply(Image.new("RGB", (1, 1), (i, 0, 0)), f"step {i}")
+        entries = trimmed.history_entries()
+        self.assertEqual([entry[0] for entry in entries], list(range(len(entries))))
+        self.assertNotEqual(trimmed._state_id, entries[-1][0])
+        for entry in entries:
+            if not entry[2]:
+                self.assertTrue(trimmed.jump_to(entry[0]))
+                self.assertEqual(trimmed.current_label, entry[1])
+
+        reset = self.document()
+        reset.apply(Image.new("RGB", (1, 1), "red"), "red")
+        reset.apply(Image.new("RGB", (1, 1), "green"), "green")
+        self.assertTrue(reset.reset())
+        entries = reset.history_entries()
+        self.assertEqual([entry[0] for entry in entries], list(range(len(entries))))
+        for entry in entries:
+            if not entry[2]:
+                self.assertTrue(reset.jump_to(entry[0]))
+                self.assertEqual(reset.current_label, entry[1])
+
     def test_reset_modified_save_snapshot_and_direct_current(self):
         d = self.document()
         d.apply(Image.new("RGB", (1, 1), "red"), "red")
