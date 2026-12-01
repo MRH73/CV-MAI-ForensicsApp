@@ -9,7 +9,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
+from .base import ForensicsTool, ResultArtifact, ToolResult
+from forensics_app.ui.theme import style_matplotlib_figure
 
 CHANNEL_COLORS = {"R": "tab:red", "G": "tab:green", "B": "tab:blue"}
 
@@ -36,8 +37,9 @@ def create_histogram(image: Image.Image) -> Image.Image:
     axes.set_ylim(0)
     axes.set_xlabel("Pixel Intensity")
     axes.set_ylabel("Frequency")
-
     canvas = FigureCanvasAgg(fig)
+    canvas.draw()
+    style_matplotlib_figure(fig, axes)
     canvas.draw()
     plot_image = Image.frombuffer(
         "RGBA", canvas.get_width_height(), canvas.buffer_rgba()
@@ -48,15 +50,25 @@ def create_histogram(image: Image.Image) -> Image.Image:
 
 class HistogramTool(ForensicsTool):
     tool_id = "histogram_visualization"
-    title = "Show image histogram"
-    category = "Visualization"
+    title = "Image histogram"
+    category = "Inspection & Color"
+    tool_kind = "artifact"
+    keywords = ("intensity", "rgb", "distribution", "chart")
     description = "Display a continuous histogram of an image."
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult:
         assert document.current is not None
         output = create_histogram(document.current)
         return ToolResult(
-            image=output,
-            message="Displayed image histogram.",
-            details={"Operation": "Histogram", "Output mode": output.mode},
+            message="Generated image intensity histogram.",
+            image=None,
+            output_kind="artifact",
+            artifacts=(ResultArtifact(
+                title="Intensity Histogram",
+                image=output,
+                kind="chart",
+                subtitle=f"{document.current.width} × {document.current.height} ({document.current.mode})",
+                promotable=True,
+            ),),
+            details={"Operation": "Intensity histogram", "Mode": document.current.mode},
         )

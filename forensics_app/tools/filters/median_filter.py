@@ -7,7 +7,11 @@ larger kernel removes more isolated noise but can remove small image details.
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+
+
+
 
 import numpy as np
 from PIL import Image
@@ -17,66 +21,18 @@ from forensics_app.core import ImageDocument
 from ..base import ForensicsTool, ToolResult
 
 
-class _MedianFilterDialog(simpledialog.Dialog):
+class _MedianFilterDialog:
     def __init__(self, parent: tk.Misc, image_size: tuple[int, int]) -> None:
-        self.kernel_size: tk.StringVar
-        self.image_size = image_size
-        self.result: int | None = None
-
-        super().__init__(parent, title="Median filter")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        self.kernel_size = tk.StringVar(value="3")
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        # Only odd kernel sizes keep one pixel as the centre of the filter area, So we give options to only odd kernels
-        ttk.Label(frame, text="Kernel size:").grid(
-            row=0, column=0, sticky="w", padx=(0, 10)
-        )
-        ttk.Combobox(
-            frame,
-            textvariable=self.kernel_size,
-            values=("3", "5", "7", "9"),
-            state="readonly",
-            width=8,
-        ).grid(row=0, column=1, sticky="w")
-
-        return frame
-
-    def validate(self) -> bool:
-        try:
-            kernel_size = int(self.kernel_size.get())
-
-            if kernel_size not in (3, 5, 7, 9): # Validation for good practice but not necessary
-                raise ValueError
-        except ValueError:
-            messagebox.showinfo(
-                "Invalid input",
-                "Kernel size must be 3, 5, 7, or 9.",
-                parent=self,
-            )
-            return False
-
-        # The kernel must fit inside both image dimensions.
-        if kernel_size > min(self.image_size): # Min(height,width)
-            messagebox.showinfo(
-                "Invalid input",
-                f"Kernel size must not be larger than the image size {self.image_size}.",
-                parent=self,
-            )
-            return False
-
-        return True
-
-    def apply(self) -> None:
-        self.result = int(self.kernel_size.get())
-
+        def fits(values):
+            return None if int(values["kernel_size"]) <= min(image_size) else f"Kernel size cannot exceed image dimensions {image_size}."
+        dialog = ToolFormDialog(parent, "Median filter", [FieldSpec("kernel_size", "Kernel size", "choice", default="3", choices=("3", "5", "7", "9"), validator=fits)])
+        self.result = int(dialog.result["kernel_size"]) if dialog.result else None
 
 class MedianFilterTool(ForensicsTool):
     tool_id = "median_filter"
     title = "Median filter"
-    category = "Filters"
+    category = "Filtering & Edges"
+    tool_kind = "transform"
     description = "Reduce isolated noise with a configurable median filter size."
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:

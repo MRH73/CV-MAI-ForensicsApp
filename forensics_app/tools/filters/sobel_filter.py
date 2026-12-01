@@ -19,8 +19,9 @@ from ..base import ForensicsTool, ToolResult
 
 class SobelFilterTool(ForensicsTool):
     tool_id = "sobel_filter"
-    title = "Sobel filter"
-    category = "Filters"
+    title = "Sobel gradient"
+    category = "Filtering & Edges"
+    tool_kind = "transform"
     description = "Highlight image edges using the Sobel gradient magnitude."
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult:
