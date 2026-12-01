@@ -7,153 +7,223 @@ from __future__ import annotations
 
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Any, Callable
 
-import numpy as np
-from PIL import Image, ImageTk
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+import numpy as np
+from PIL import Image
 from sklearn.decomposition import PCA
 
-from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
+from forensics_app.core import DocumentSnapshot, ImageDocument, MODEL_CACHE
+from forensics_app.core.formats import IMAGE_EXTENSIONS
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+from forensics_app.ui.theme import style_matplotlib_figure
+from .base import ForensicsTool, ResultArtifact, ToolResult
 
 # Use the provided dataset, which already has training and test folders.
 DEFAULT_FOLDER = Path(__file__).resolve().parents[2] / "datasets" / "images"
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+MODEL_NAME = "eigenfaces_model.npz"
 
 
-class _EigenfacesDialog(simpledialog.Dialog):
-    def __init__(self, parent: tk.Misc) -> None:
-        self.result: tuple[Path, int, str] | None = None
-        super().__init__(parent, title="Eigenface builder")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        self.folder = tk.StringVar(value=str(DEFAULT_FOLDER))
-        self.components = tk.StringVar(value="5")
-        # Build exactly K patterns unless the user asks to reuse the same model.
-        self.mode = tk.StringVar(value="Build and save model")
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-        # Row 1: Folder containing the dataset and its saved model.
-        ttk.Label(frame, text="Face folder:").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        ttk.Entry(frame, textvariable=self.folder, width=45, state="readonly").grid(row=0, column=1)
-        ttk.Button(frame, text="Open folder", command=self._choose_folder).grid(row=0, column=2, padx=10)
-        # Row 2: Build PCA once or load the values already saved on disk.
-        ttk.Label(frame, text="Model:").grid(row=1, column=0, sticky="w", pady=10)
-        ttk.Combobox(
-            frame, textvariable=self.mode, state="readonly",
-            values=("Load saved model", "Build and save model"), width=24,
-        ).grid(row=1, column=1, sticky="w", pady=10)
-        # Row 3: Number of patterns to learn. A different K trains a new model.
-        ttk.Label(frame, text="Eigenfaces K (integer >= 1):").grid(
-            row=2, column=0, sticky="w", padx=(0, 10), pady=10,
-        )
-        entry = ttk.Entry(frame, textvariable=self.components, width=10)
-        entry.grid(row=2, column=1, sticky="w", pady=10)
-        return entry
-
-    def _choose_folder(self) -> None:
-        folder = filedialog.askdirectory(title="Select face dataset folder", parent=self)
-        if folder:
-            self.folder.set(folder)
-
-    def validate(self) -> bool:
-        try:
-            folder = Path(self.folder.get())
-            if not self.folder.get().strip() or (folder.exists() and not folder.is_dir()):
-                raise ValueError("Select a folder for the face images.")
-            if int(self.components.get()) < 1:
-                raise ValueError("K must be a positive integer.")
-            if self.mode.get() not in ("Load saved model", "Build and save model"):
-                raise ValueError("Select whether to build or load the model.")
-            if self.mode.get() == "Load saved model" and not (folder / "eigenfaces_model.npz").is_file():
-                raise ValueError("No eigenfaces_model.npz in this folder. Build the model first.")
-        except ValueError as error:
-            messagebox.showinfo("Invalid input", str(error), parent=self)
-            return False
-        return True
-
-    def apply(self) -> None:
-        self.result = (Path(self.folder.get()), int(self.components.get()), self.mode.get())
+def _report(
+    progress: Callable[[str, float | None], None] | None,
+    message: str,
+    fraction: float | None = None,
+) -> None:
+    if progress is not None:
+        progress(message, fraction)
 
 
 class EigenfacesTool(ForensicsTool):
     tool_id = "eigenfaces"
-    title = "Eigenface builder"
-    category = "Faces"
+    title = "Eigenface builder (PCA)"
+    category = "Faces & Biometrics"
     description = "Train K eigenfaces from the provided faces, or reuse a model with the same K."
     requires_image = False
+    tool_kind = "artifact"
+    supports_async = True
+    is_heavy = True
+    keywords = ("eigenfaces", "pca", "faces", "biometrics", "subspace", "components")
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
-        dialog = _EigenfacesDialog(parent)
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> dict[str, Any] | None:
+        def _validate(values: dict[str, Any]) -> str | None:
+            folder = Path(values["folder"])
+            if values["mode"] == "Load saved model" and not (folder / MODEL_NAME).is_file():
+                return f"No {MODEL_NAME} in this folder. Build the model first."
+            if values["mode"] == "Build and save model" and not (folder / "train_data" / "faces").is_dir():
+                return "Select the dataset folder containing train_data/faces/."
+            return None
+
+        dialog = ToolFormDialog(
+            parent,
+            self.title,
+            fields=[
+                FieldSpec(
+                    name="folder",
+                    label="Face folder",
+                    kind="folder",
+                    default=str(DEFAULT_FOLDER),
+                    must_exist=True,
+                    hint="Dataset folder containing the expected train_data/faces/ subfolder and saved model.",
+                ),
+                FieldSpec(
+                    name="mode",
+                    label="Model",
+                    kind="choice",
+                    default="Build and save model",
+                    choices=("Load saved model", "Build and save model"),
+                    hint="Load saved PCA components or fit a new eigenface subspace.",
+                ),
+                FieldSpec(
+                    name="k",
+                    label="Eigenfaces K",
+                    kind="int",
+                    default=5,
+                    min_val=1,
+                    hint="Number of principal components (integer >= 1). A different K retrains the model.",
+                ),
+            ],
+            description=self.description,
+            submit_label="Run PCA",
+            validator=_validate,
+        )
         if dialog.result is None:
             return None
-        folder, k, mode = dialog.result
-        # The model file is inside the folder selected in the dialog.
-        model_path = folder / "eigenfaces_model.npz"
-        model = None
+        return {
+            "folder": Path(dialog.result["folder"]),
+            "k": int(dialog.result["k"]),
+            "mode": str(dialog.result["mode"]),
+        }
+
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: dict[str, Any],
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult:
+        folder = Path(params["folder"])
+        k = int(params["k"])
+        mode = str(params["mode"])
+        if k < 1:
+            raise ValueError("K must be a positive integer.")
+
+        model_path = folder / MODEL_NAME
+        model: dict[str, np.ndarray] | None = None
+        message = ""
+
         if mode == "Load saved model":
-            # Reuse all saved patterns only when their count matches K.
+            _report(progress, "Loading saved eigenface model…", 0.2)
             model = self._load_model(model_path)
             message = "Loaded the saved eigenface model without retraining."
+
         if model is None or len(model["eigenfaces"]) != k:
-            # A different K always fits PCA again using all training faces.
+            _report(progress, "Loading training face images…", 0.2)
             images, labels, files, shape = self._load_training(folder)
+            _report(progress, f"Fitting PCA for {k} eigenfaces…", 0.55)
             model = self._fit(images, k)
             # These labels say 'faces'; this dataset has no person names.
             model.update(train_labels=labels, train_files=files, image_shape=np.asarray(shape))
-            # Save the mean, K patterns, weights and file paths in one file.
+            _report(progress, "Saving eigenface model…", 0.8)
             np.savez_compressed(model_path, **model)
+            self._cache_model(model_path, model)
             message = f"Trained and saved a model with {k} eigenfaces."
 
-        shape = tuple(model["image_shape"])
-        # Show all K patterns learned by this model, without slicing an older model.
+        shape = tuple(int(dim) for dim in model["image_shape"])
+        actual_k = len(model["eigenfaces"])
+        variance = float(model["explained_variance_ratio"].sum())
+
+        _report(progress, "Rendering eigenface gallery…", 0.9)
         gallery = self._visualize(model["eigenfaces"], shape)
-        self._show_gallery(parent, gallery)
+        _report(progress, "Eigenface builder complete.", 1.0)
+
         return ToolResult(
             message=message,
+            output_kind="artifact",
+            artifacts=(
+                ResultArtifact(
+                    title=f"First {actual_k} Eigenfaces",
+                    image=gallery,
+                    kind="gallery",
+                    subtitle=f"{len(model['train_labels'])} faces · {variance:.1%} explained variance",
+                ),
+            ),
+            highlights={
+                "Eigenfaces": str(actual_k),
+                "Variance": f"{variance:.1%}",
+            },
             details={
-                "Training images": len(model["train_labels"]), "Training class": "faces",
-                "Eigenfaces": len(model["eigenfaces"]),
+                "Training images": len(model["train_labels"]),
+                "Training class": "faces",
+                "Eigenfaces": actual_k,
                 "Image size": f"{shape[1]} x {shape[0]}",
-                "Explained variance": f"{model['explained_variance_ratio'].sum():.1%}",
+                "Explained variance": f"{variance:.1%}",
                 "Model": str(model_path),
             },
         )
 
-    def _load_model(self, path: Path) -> dict:
-        # Read the learned values from disk. No training happens here.
-        fields = (
-            "mean", "eigenfaces", "coefficients", "explained_variance_ratio",
-            "train_labels", "train_files", "image_shape",
-        )
-        with np.load(path, allow_pickle=False) as saved:
-            if not set(fields).issubset(saved.files):
-                raise ValueError("The saved model is missing PCA arrays or image labels.")
-            model = {field: saved[field] for field in fields}
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)
 
-        # Check that the image size, patterns and labels belong to the same model.
-        shape = model["image_shape"]
-        faces = model["eigenfaces"]
-        labels = model["train_labels"]
-        if (shape.shape != (2,) or shape.dtype.kind not in "iu" or np.any(shape <= 0)
-                or faces.ndim != 2 or faces.shape[0] < 1
+    def _model_cache_key(self, path: Path) -> tuple[str, str, int, int]:
+        stat = path.stat()
+        return ("eigenfaces", str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+
+    def _cache_model(self, path: Path, model: dict[str, np.ndarray]) -> None:
+        if path.is_file():
+            MODEL_CACHE.set(self._model_cache_key(path), model)
+
+    def _load_model(self, path: Path) -> dict[str, np.ndarray]:
+        if not path.is_file():
+            raise FileNotFoundError(f"No {path.name} in {path.parent}. Build the model first.")
+
+        def _read_and_validate() -> dict[str, np.ndarray]:
+            fields = (
+                "mean",
+                "eigenfaces",
+                "coefficients",
+                "explained_variance_ratio",
+                "train_labels",
+                "train_files",
+                "image_shape",
+            )
+            with np.load(path, allow_pickle=False) as saved:
+                if not set(fields).issubset(saved.files):
+                    raise ValueError("The saved model is missing PCA arrays or image labels.")
+                model = {field: saved[field] for field in fields}
+
+            # Check that the image size, patterns and labels belong to the same model.
+            shape = model["image_shape"]
+            faces = model["eigenfaces"]
+            labels = model["train_labels"]
+            if (
+                shape.shape != (2,)
+                or shape.dtype.kind not in "iu"
+                or np.any(shape <= 0)
+                or faces.ndim != 2
+                or faces.shape[0] < 1
                 or faces.shape[1] != int(np.prod(shape))
                 or model["mean"].shape != (faces.shape[1],)
-                or labels.ndim != 1 or len(labels) < 2
+                or labels.ndim != 1
+                or len(labels) < 2
                 or model["train_files"].shape != labels.shape
                 or model["coefficients"].shape != (len(labels), len(faces))
-                or model["explained_variance_ratio"].shape != (len(faces),)):
-            raise ValueError("The saved model has inconsistent array sizes.")
-        for field in fields[:4]:
-            if model[field].dtype.kind not in "fiu" or not np.isfinite(model[field]).all():
-                raise ValueError("The saved PCA arrays must contain finite numbers.")
-        return model
+                or model["explained_variance_ratio"].shape != (len(faces),)
+            ):
+                raise ValueError("The saved model has inconsistent array sizes.")
+            for field in fields[:4]:
+                if model[field].dtype.kind not in "fiu" or not np.isfinite(model[field]).all():
+                    raise ValueError("The saved PCA arrays must contain finite numbers.")
+            return model
 
-    def _load_training(self, folder: Path):
+        return MODEL_CACHE.get_or_load(self._model_cache_key(path), _read_and_validate)
+
+    def _load_training(self, folder: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
         images, labels, files = [], [], []
-        shape = None
+        shape: tuple[int, int] | None = None
         training = folder / "train_data" / "faces"
         if not training.is_dir():
             raise ValueError("Select the dataset folder containing train_data/faces.")
@@ -172,11 +242,11 @@ class EigenfacesTool(ForensicsTool):
             images.append(pixels.ravel())
             labels.append("faces")
             files.append(path.relative_to(folder).as_posix())
-        if len(images) < 2:
+        if len(images) < 2 or shape is None:
             raise ValueError("At least two face images are required in train_data/faces.")
         return np.asarray(images), np.asarray(labels), np.asarray(files), shape
 
-    def _fit(self, images: np.ndarray, k: int) -> dict:
+    def _fit(self, images: np.ndarray, k: int) -> dict[str, np.ndarray]:
         # Centering leaves at most N-1 independent directions for N training images.
         maximum = min(len(images) - 1, images.shape[1])
         if not 1 <= k <= maximum:
@@ -185,17 +255,15 @@ class EigenfacesTool(ForensicsTool):
             raise ValueError("Training images must contain some variation.")
 
         # PCA finds shared patterns in the training faces. K is the pattern count.
-        # Each pattern uses all pixel positions, not just one eye or one mouth.
         # randomized is a faster approximate calculation; 42 makes it repeatable.
         pca = PCA(n_components=k, svd_solver="randomized", random_state=42)
-        # Fit learns the average face and K patterns. Test photos are not used.
         pca.fit(images)
-        # Give each photo K weights: how much of each pattern it uses.
         coefficients = pca.transform(images)
-        # mean_ is the average face; components_ are the shared patterns.
         return {
-            "mean": pca.mean_, "eigenfaces": pca.components_,
-            "coefficients": coefficients, "explained_variance_ratio": pca.explained_variance_ratio_,
+            "mean": pca.mean_,
+            "eigenfaces": pca.components_,
+            "coefficients": coefficients,
+            "explained_variance_ratio": pca.explained_variance_ratio_,
         }
 
     def _visualize(self, eigenfaces: np.ndarray, shape: tuple[int, int]) -> Image.Image:
@@ -204,25 +272,15 @@ class EigenfacesTool(ForensicsTool):
         figure = Figure(figsize=(columns * 2, rows * 2.5), layout="constrained")
         for index, eigenface in enumerate(eigenfaces):
             axes = figure.add_subplot(rows, columns, index + 1)
-            # Put the flattened pattern back into the original image shape.
             # Only the display is rescaled; the saved eigenvectors keep their values.
             axes.imshow(eigenface.reshape(shape), cmap="gray")
-            # This is a shared pattern, not a person's photo, so it has no person name.
-            axes.set_title(f"Eigenface {index + 1}")
+            axes.set_title(f"Eigenface {index + 1}", fontsize=9)
             axes.axis("off")
+        style_matplotlib_figure(figure)
         canvas = FigureCanvasAgg(figure)
         canvas.draw()
         return Image.frombuffer(
-            "RGBA", canvas.get_width_height(), canvas.buffer_rgba(),
+            "RGBA",
+            canvas.get_width_height(),
+            canvas.buffer_rgba(),
         ).convert("RGB")
-
-    def _show_gallery(self, parent: tk.Misc, gallery: Image.Image) -> None:
-        # A dataset tool can run without a current image, so keep its gallery separate.
-        window = tk.Toplevel(parent)
-        window.title("First K eigenfaces")
-        gallery.thumbnail((int(window.winfo_screenwidth() * 0.8), int(window.winfo_screenheight() * 0.75)))
-        photo = ImageTk.PhotoImage(gallery, master=window)
-        ttk.Label(window, image=photo).pack(padx=10, pady=10)
-        ttk.Button(window, text="Close", command=window.destroy).pack(pady=(0, 10))
-        window.bind("<Escape>", lambda event: window.destroy())
-        parent.wait_window(window)
