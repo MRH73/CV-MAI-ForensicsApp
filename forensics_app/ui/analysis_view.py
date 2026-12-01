@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+import re
 from tkinter import filedialog, ttk
 from typing import Callable, Sequence
 
@@ -15,15 +16,28 @@ class AnalysisView(ttk.Frame):
         self._artifacts: tuple[ResultArtifact, ...] = ()
         self._on_promote: Callable[[ResultArtifact], None] | None = None
         self._index = 0
+        self.style = ttk.Style(self)
         self.tabs = ttk.Frame(self); self.tabs.pack(fill="x")
         self.heading = ttk.Label(self, text="", font=("TkDefaultFont", 14, "bold")); self.heading.pack(anchor="w", pady=(6, 0))
         self.subtitle = ttk.Label(self, text=""); self.subtitle.pack(anchor="w")
-        self.viewer = ImageView(self); self.viewer.pack(fill="both", expand=True, pady=6)
-        actions = ttk.Frame(self); actions.pack(fill="x")
-        self.save_button = ttk.Button(actions, text="Save PNG…", command=self._save); self.save_button.pack(side="left")
-        self.promote_button = ttk.Button(actions, text="Promote to Working Image", command=self._promote); self.promote_button.pack(side="right")
+        self.viewer = ImageView(self)
+        self.actions = ttk.Frame(self); self.actions.pack(fill="x")
+        self.save_button = ttk.Button(self.actions, text="Save PNG…", command=self._save); self.save_button.pack(side="left")
+        self.promote_button = ttk.Button(self.actions, text="Promote to Working Image", command=self._promote); self.promote_button.pack(side="right")
+        for widget, style_name in ((self.tabs, "Toolbar.TFrame"), (self.heading, "Title.TLabel"),
+                                   (self.subtitle, "Muted.TLabel"), (self.actions, "Surface.TFrame"),
+                                   (self.save_button, "Ghost.TButton"), (self.promote_button, "Primary.TButton")):
+            self._apply_style(widget, style_name)
         self.empty = ttk.Label(self, text="Run an analysis, visualization, or matching tool to view outputs here.", anchor="center", wraplength=480)
         self.clear()
+
+    def _apply_style(self, widget: ttk.Widget, style_name: str) -> None:
+        """Use configured darkroom styles when available; ttk falls back otherwise."""
+        try:
+            if self.style.lookup(style_name, "background") or self.style.lookup(style_name, "foreground"):
+                widget.configure(style=style_name)
+        except tk.TclError:
+            pass
 
     def show_artifacts(self, artifacts: Sequence[ResultArtifact], *, on_promote: Callable[[ResultArtifact], None] | None = None) -> None:
         self._artifacts = tuple(artifacts); self._on_promote = on_promote; self._index = 0
@@ -34,8 +48,8 @@ class AnalysisView(ttk.Frame):
         if len(self._artifacts) > 1:
             for i, artifact in enumerate(self._artifacts):
                 ttk.Button(self.tabs, text=artifact.title, command=lambda i=i:self._select(i)).pack(side="left", padx=2)
-        self.viewer.pack(fill="both", expand=True, pady=6)
-        self.save_button.pack(side="left")
+        self.viewer.pack(fill="both", expand=True, pady=6, before=self.actions)
+        self.save_button.pack(side="left", in_=self.actions)
         self._select(0)
 
     def _select(self, index: int) -> None:
@@ -49,7 +63,9 @@ class AnalysisView(ttk.Frame):
 
     def _save(self) -> None:
         if not self._artifacts: return
-        path=filedialog.asksaveasfilename(defaultextension=".png",filetypes=(("PNG image","*.png"),("All files","*.*")))
+        artifact=self._artifacts[self._index]
+        initialfile=re.sub(r"[^A-Za-z0-9._ -]+", "", artifact.title).strip(" .") or "analysis"
+        path=filedialog.asksaveasfilename(parent=self, initialfile=f"{initialfile}.png", defaultextension=".png",filetypes=(("PNG image","*.png"),("All files","*.*")))
         if path: self._artifacts[self._index].image.save(path, format="PNG")
 
     def _promote(self) -> None:

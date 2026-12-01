@@ -7,7 +7,7 @@ from PIL import Image
 
 from forensics_app.ui.image_view import (
     ImageView,
-    canvas_to_image_coords, clamp_zoom, compose_split_preview, compute_fit_zoom,
+    canvas_to_image_coords, clamp_zoom, compose_split_preview, compute_fit_zoom, image_split_canvas_x,
 )
 from forensics_app.ui.analysis_view import AnalysisView
 from forensics_app.tools.base import ResultArtifact
@@ -36,6 +36,9 @@ class ViewportMathTests(unittest.TestCase):
         self.assertEqual(result.getpixel((0,0)),(255,0,0,255))
         self.assertEqual(result.getpixel((1,0)),(128,128,128,255))
 
+    def test_split_canvas_seam_tracks_image(self):
+        self.assertEqual(image_split_canvas_x((300, 200), (100, 50), 2, (10, -5), .5), 160)
+
 
 class TkSmokeTests(unittest.TestCase):
     @classmethod
@@ -52,12 +55,24 @@ class TkSmokeTests(unittest.TestCase):
 
     def test_image_view_show(self):
         view=ImageView(self.root); view.pack(); view.show(Image.new("RGB",(16,16)),original=Image.new("RGB",(16,16),(2,3,4)))
-        self.root.update_idletasks(); self.assertIsNotNone(view._photo); view.destroy()
+        self.root.update_idletasks(); self.assertIsNotNone(view._photo)
+        view._fit_mode=True; view._zoom=.4; view._on_resize(None); self.assertGreater(view._zoom,.4)
+        view._toggle_zoom(None); self.assertEqual(view._zoom,1.0)
+        view.fit(); self.assertNotEqual(view._zoom,1.0); view._toggle_zoom(None); self.assertEqual(view._zoom,1.0)
+        view._hover(type("Event",(),{"x":-20,"y":-20})())
+        self.assertIn("16 × 16",view.telemetry.cget("text"))
+        view.show(None); self.assertEqual(view.telemetry.cget("text"),"No image loaded")
+        old=view._empty_widgets[0]; view._render(); self.assertFalse(old.winfo_exists())
+        view.destroy()
 
     def test_analysis_view_artifacts(self):
         view=AnalysisView(self.root); view.pack()
         view.show_artifacts((ResultArtifact("Histogram",Image.new("RGB",(8,8)),promotable=True),),on_promote=lambda _a:None)
-        self.root.update_idletasks(); self.assertEqual(view.heading.cget("text"),"Histogram"); view.destroy()
+        self.root.update_idletasks(); self.assertEqual(view.heading.cget("text"),"Histogram")
+        view.clear(); view.show_artifacts((ResultArtifact("Feature / Matches",Image.new("RGB",(8,8))),))
+        self.root.update_idletasks(); self.assertEqual(view.heading.cget("text"),"Feature / Matches")
+        self.assertEqual(str(view.viewer.winfo_manager()), "pack")
+        self.assertEqual(str(view.actions.winfo_manager()), "pack"); view.destroy()
 
 
 if __name__ == "__main__":

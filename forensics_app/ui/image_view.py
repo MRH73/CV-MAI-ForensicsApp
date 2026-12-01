@@ -54,6 +54,14 @@ def compose_split_preview(original: Image.Image, current: Image.Image, split_rat
     return base
 
 
+def image_split_canvas_x(canvas_size: tuple[int, int], image_size: tuple[int, int], zoom: float,
+                         pan_offset: tuple[float, float], split_ratio: float) -> int:
+    cw, _ = canvas_size
+    iw, _ = image_size
+    cx = (cw - iw * zoom) / 2 + pan_offset[0]
+    return round(cx + round(iw * split_ratio) * zoom)
+
+
 class ImageView(ttk.Frame):
     def __init__(self, parent: tk.Misc, *, on_open_request: Callable[[], None] | None = None,
                  on_pixel_hover: Callable[[dict[str, Any] | None], None] | None = None,
@@ -68,11 +76,13 @@ class ImageView(ttk.Frame):
         self._photo: ImageTk.PhotoImage | None = None
         self._zoom = 1.0
         self._fit_zoom = 1.0
+        self._fit_mode = True
         self._pan = (0.0, 0.0)
         self._drag = None
         self._split_ratio = .5
         self._busy = ""
         self._peek = False
+        self._empty_widgets: list[tk.Widget] = []
         self.toolbar = ttk.Frame(self)
         self.toolbar.pack(fill="x", pady=(0, 4))
         ttk.Button(self.toolbar, text="Fit", command=self.fit).pack(side="left")
@@ -109,7 +119,8 @@ class ImageView(ttk.Frame):
 
     def show(self, image: Image.Image | None, *, original: Image.Image | None = None, legend: tuple[LegendItem, ...] = ()) -> None:
         self._source, self._original, self._legend = image, original, tuple(legend)
-        can_compare = original is not None and image is not None and original.size != image.size or (original is not None and image is not None and original.tobytes() != image.tobytes())
+        can_compare = (original is not None and image is not None and
+                       (original.size != image.size or original.mode != image.mode or original.tobytes() != image.tobytes()))
         self.compare.configure(state="readonly" if can_compare else "disabled")
         if not can_compare: self.compare.set("Off")
         self._pan = (0.0, 0.0)
@@ -119,35 +130,50 @@ class ImageView(ttk.Frame):
     def fit(self):
         if self._source is not None:
             self._fit_zoom = compute_fit_zoom(self._source.size, (max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)))
-            self._zoom = self._fit_zoom; self._pan = (0.0, 0.0)
+            self._zoom = self._fit_zoom; self._fit_mode = True; self._pan = (0.0, 0.0)
         self._render()
 
-    def one_to_one(self): self._zoom = 1.0; self._pan = (0.0, 0.0); self._render()
-    def _set_zoom(self, z): self._zoom = clamp_zoom(z); self._render()
+    def one_to_one(self): self._zoom = 1.0; self._fit_mode = False; self._pan = (0.0, 0.0); self._render()
+    def _set_zoom(self, z): self._zoom = clamp_zoom(z); self._fit_mode = False; self._render()
     def _zoom_at(self, x, y, factor):
         if self._source is None: return
         before = canvas_to_image_coords((x, y), self._canvas_size(), self._source.size, self._zoom, self._pan)
         self._zoom = clamp_zoom(self._zoom * factor)
+        self._fit_mode = False
         if before:
             cw, ch = self._canvas_size(); iw, ih = self._source.size
             self._pan = (x - (cw-iw*self._zoom)/2 - before[0]*self._zoom, y-(ch-ih*self._zoom)/2-before[1]*self._zoom)
         self._render()
     def _wheel(self, e): self._zoom_at(e.x, e.y, 1.15 if e.delta > 0 else 1/1.15)
     def _canvas_size(self): return max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
-    def _on_resize(self, _e): self.after_idle(self._render)
-    def _toggle_zoom(self, _e): self.fit() if abs(self._zoom-1) > .02 else self.one_to_one()
-    def _space_down(self, _e): self._peek = True; self._render()
-    def _space_up(self, _e): self._peek = False; self._render()
+    def _on_resize(self, _e):
+        if self._fit_mode and self._source is not None:
+            self._fit_zoom = compute_fit_zoom(self._source.size, self._canvas_size())
+            self._zoom = self._fit_zoom
+        self.after_idle(self._render)
+    def _toggle_zoom(self, _e): self.fit() if abs(self._zoom - 1.0) <= 0.02 else self.one_to_one()
+    def _space_down(self, e):
+        if isinstance(e.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, ttk.Spinbox)) or self._original is None or not self.winfo_ismapped(): return
+        self._peek = True; self._render()
+    def _space_up(self, e):
+        if isinstance(e.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, ttk.Spinbox)) or self._original is None or not self.winfo_ismapped(): return
+        self._peek = False; self._render()
     def _press(self, e):
         if self._source is None: return
         if self.compare.get() == "Split" and abs(e.x-self._split_x()) < 12: self._drag = ("split", e.x); return
         self._drag = ("pan", e.x, e.y, *self._pan)
     def _motion(self, e):
         if not self._drag: return
-        if self._drag[0] == "split": self._split_ratio = min(.95, max(.05, e.x/max(self._canvas_size()[0],1))); self._render()
-        else: self._pan=(self._drag[3]+e.x-self._drag[1], self._drag[4]+e.y-self._drag[2]); self._render(active=True)
+        if self._drag[0] == "split":
+            iw=self._source.width; cx=(self._canvas_size()[0]-iw*self._zoom)/2+self._pan[0]
+            self._split_ratio = min(.95, max(.05, (e.x-cx)/max(iw*self._zoom,1))); self._render()
+        else:
+            self._fit_mode=False
+            self._pan=(self._drag[3]+e.x-self._drag[1], self._drag[4]+e.y-self._drag[2]); self._render(active=True)
     def _release(self, _e): self._drag=None; self._render()
-    def _split_x(self): return round(self._canvas_size()[0]*self._split_ratio)
+    def _split_x(self):
+        if self._source is None: return round(self._canvas_size()[0]*self._split_ratio)
+        return image_split_canvas_x(self._canvas_size(),self._source.size,self._zoom,self._pan,self._split_ratio)
     def _hover(self, e):
         if self._source is None: return
         pt=canvas_to_image_coords((e.x,e.y),self._canvas_size(),self._source.size,self._zoom,self._pan)
@@ -159,6 +185,10 @@ class ImageView(ttk.Frame):
         if self.on_pixel_hover: self.on_pixel_hover(None if pt is None else {"x":pt[0],"y":pt[1],"value":val,"mode":self._source.mode})
 
     def _render(self, active=False):
+        for widget in self._empty_widgets:
+            try: widget.destroy()
+            except tk.TclError: pass
+        self._empty_widgets.clear()
         self.canvas.delete("all"); w,h=self._canvas_size()
         self.zoom_label.configure(text=f"{self._zoom*100:.0f}%")
         if self._source is None:
@@ -168,9 +198,12 @@ class ImageView(ttk.Frame):
             self.canvas.create_text(w/2,h*.45,text="Open an image to begin forensic inspection",fill=COLORS["text_secondary"])
             b=ttk.Button(self.canvas,text="Open Evidence Image",command=lambda:self.on_open_request and self.on_open_request())
             self.canvas.create_window(w/2,h*.57,window=b)
+            self._empty_widgets.append(b)
             self.canvas.create_text(w/2,h*.67,text="Ctrl+O  /  Cmd+O",fill=COLORS["text_muted"])
             for i,(label,cb) in enumerate(self.quick_actions):
-                self.canvas.create_window(w/2,h*.75+i*30,window=ttk.Button(self.canvas,text=label,command=cb))
+                action=ttk.Button(self.canvas,text=label,command=cb)
+                self.canvas.create_window(w/2,h*.75+i*30,window=action); self._empty_widgets.append(action)
+            self.telemetry.configure(text="No image loaded")
         else:
             src=self._original if (self.compare.get()=="Original" or self._peek) and self._original else self._source
             if self.compare.get()=="Split" and self._original: src=compose_split_preview(self._original,self._source,self._split_ratio)
@@ -184,12 +217,18 @@ class ImageView(ttk.Frame):
                 self._photo=ImageTk.PhotoImage(preview); self.canvas.create_image(cx+x0*self._zoom,cy+y0*self._zoom,image=self._photo,anchor="nw")
             if self.compare.get()=="Split" and self._original:
                 self.canvas.create_line(self._split_x(),0,self._split_x(),h,fill=COLORS["accent_primary"],width=2)
+                self.canvas.create_rectangle(12,10,82,32,fill=COLORS["bg_elevated"],outline=COLORS["border_subtle"])
+                self.canvas.create_text(47,21,text="Original",fill=COLORS["text_primary"])
+                self.canvas.create_rectangle(w-92,10,w-12,32,fill=COLORS["bg_elevated"],outline=COLORS["border_subtle"])
+                self.canvas.create_text(w-52,21,text="Processed",fill=COLORS["text_primary"])
             if self._legend:
                 y=14
+                max_width=max((len(item.label) for item in self._legend),default=0)*8+48
+                self.canvas.create_rectangle(8,8,16+max_width,16+21*len(self._legend),fill=COLORS["bg_elevated"],outline=COLORS["border_subtle"])
                 for item in self._legend:
                     self.canvas.create_rectangle(14,y,26,y+12,fill=item.color,outline="")
                     self.canvas.create_text(33,y+6,text=item.label,anchor="w",fill=COLORS["text_primary"]); y+=21
             if self._busy:
                 self.canvas.create_rectangle(w*.3,h*.43,w*.7,h*.57,fill=COLORS["bg_elevated"],outline=COLORS["border_subtle"])
                 self.canvas.create_text(w/2,h/2,text=self._busy,fill=COLORS["text_primary"])
-            if not self.telemetry.cget("text"): self.telemetry.configure(text=f"{iw} × {ih}   {src.mode}   {self._zoom*100:.0f}%")
+            self.telemetry.configure(text=f"{iw} × {ih}   {src.mode}   {self._zoom*100:.0f}%")
