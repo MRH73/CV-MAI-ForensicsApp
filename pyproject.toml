@@ -5,9 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "forensics-app"
 version = "0.1.0"
-description = "Extensible Tkinter starter for an MSc Computer Vision course"
-requires-python = ">=3.10"
-dependencies = ["Pillow>=10.0,<13",
+description = "ForensicsApp — Desktop Computer Vision & Digital Forensics Workstation"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "Pillow>=10.0,<13",
     "numpy>=1.24,<3",
     "matplotlib>=3.7",
     "scikit-image>=0.19.0,<1.0.0",
@@ -17,7 +19,8 @@ dependencies = ["Pillow>=10.0,<13",
     "ultralytics>=8.3",
     "umap-learn>=0.5,<1",
     "tensorflow>=2.16,<3",
-    "transformers"
+    "torch>=2.1",
+    "transformers>=4.40",
 ]
 
 [tool.setuptools.packages.find]
