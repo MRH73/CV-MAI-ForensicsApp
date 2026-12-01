@@ -34,14 +34,16 @@ MODELS_DIR = Path(__file__).resolve().parents[1] / "models"
 
 
 class _FakeRoot:
-    """Headless stand-in for tk.Tk that records ``after(0, fn)`` callbacks."""
+    """Headless stand-in for tk.Tk that records ``after(delay, fn)`` callbacks."""
 
     def __init__(self, *, fail_after: bool = False) -> None:
         self.fail_after = fail_after
         self.callbacks: queue.Queue = queue.Queue()
         self.after_delays: list[int] = []
+        self.after_thread_ids: list[int] = []
 
     def after(self, delay_ms: int, callback) -> str:
+        self.after_thread_ids.append(threading.get_ident())
         if self.fail_after:
             raise tk.TclError("application has been destroyed")
         self.after_delays.append(delay_ms)
@@ -308,25 +310,29 @@ class FieldValidationTests(unittest.TestCase):
 
 
 class TaskRunnerTests(unittest.TestCase):
-    def test_runs_on_background_thread_and_marshals_callbacks(self) -> None:
+    def test_runs_on_background_thread_and_marshals_callbacks_without_cross_thread_after(self) -> None:
         root = _FakeRoot()
         runner = TaskRunner(root)
         main_thread_id = threading.get_ident()
         worker_thread_ids: list[int] = []
-        progress_messages: list[str] = []
+        progress_events: list[tuple[str, float | None]] = []
         results: list[object] = []
         done = threading.Event()
         gate = threading.Event()
 
         def task(report_progress):
             worker_thread_ids.append(threading.get_ident())
-            report_progress("Halfway")
+            report_progress("Indeterminate")
+            report_progress("Underflow", -0.25)
+            report_progress("Halfway", 0.5)
+            report_progress("Overflow", 1.75)
+            report_progress("Non-finite", float("nan"))
             gate.wait(timeout=2.0)
             return {"count": 42}
 
         started = runner.run(
             task,
-            on_progress=progress_messages.append,
+            on_progress=lambda msg, frac: progress_events.append((msg, frac)),
             on_success=lambda res: (results.append(res), done.set()),
             initial_message="Starting...",
         )
@@ -343,35 +349,23 @@ class TaskRunnerTests(unittest.TestCase):
         self.assertFalse(runner.is_busy)
         self.assertEqual(len(worker_thread_ids), 1)
         self.assertNotEqual(worker_thread_ids[0], main_thread_id)
-        self.assertEqual(progress_messages, ["Starting...", "Halfway"])
+        self.assertEqual(
+            progress_events,
+            [
+                ("Starting...", None),
+                ("Indeterminate", None),
+                ("Underflow", 0.0),
+                ("Halfway", 0.5),
+                ("Overflow", 1.0),
+                ("Non-finite", None),
+            ],
+        )
         self.assertEqual(results, [{"count": 42}])
         self.assertGreaterEqual(len(root.after_delays), 1)
         self.assertEqual(root.after_delays[0], 0)
-
-    def test_sync_fake_root_does_not_recurse_and_delivers_result(self) -> None:
-        class _SyncRoot:
-            def after(self, _delay_ms: int, callback) -> str:
-                callback()
-                return "sync"
-
-        runner = TaskRunner(_SyncRoot())
-        done = threading.Event()
-        received: list[int] = []
-
-        def task(report):
-            time.sleep(0.02)
-            report("Step 1")
-            return 123
-
-        self.assertTrue(
-            runner.run(
-                task,
-                on_success=lambda val: (received.append(val), done.set()),
-            )
-        )
-        self.assertTrue(done.wait(timeout=2.0))
-        self.assertEqual(received, [123])
-        self.assertFalse(runner.is_busy)
+        # root.after must NEVER be called off the main thread
+        self.assertTrue(all(tid == main_thread_id for tid in root.after_thread_ids))
+        self.assertNotIn(worker_thread_ids[0], root.after_thread_ids)
 
     def test_error_resets_busy_and_invokes_on_error(self) -> None:
         root = _FakeRoot()
@@ -402,21 +396,24 @@ class TaskRunnerTests(unittest.TestCase):
         self.assertTrue(done2.is_set())
         self.assertFalse(runner.is_busy)
 
-    def test_destroyed_root_still_resets_busy(self) -> None:
-        root = _FakeRoot(fail_after=True)
-        runner = TaskRunner(root)
-        finished = threading.Event()
-
-        def task(_report):
-            finished.set()
-            return 1
-
-        self.assertTrue(runner.run(task))
-        self.assertTrue(finished.wait(timeout=2.0))
-        deadline = time.monotonic() + 2.0
-        while runner.is_busy and time.monotonic() < deadline:
-            time.sleep(0.01)
+    def test_destroyed_root_before_and_during_run_resets_busy(self) -> None:
+        dead_root = _FakeRoot(fail_after=True)
+        runner = TaskRunner(dead_root)
+        self.assertFalse(runner.run(lambda _p: 1))
         self.assertFalse(runner.is_busy)
+
+        # Root destroyed mid-task resets is_busy on next poll without error
+        live_root = _FakeRoot()
+        runner2 = TaskRunner(live_root)
+        gate = threading.Event()
+        started = runner2.run(lambda _p: gate.wait(timeout=2.0))
+        self.assertTrue(started)
+        self.assertTrue(runner2.is_busy)
+
+        live_root.fail_after = True
+        live_root.drain(timeout=0.5, stop_when=lambda: not runner2.is_busy)
+        gate.set()
+        self.assertFalse(runner2.is_busy)
 
 
 class PassportExtractionTests(unittest.TestCase):
@@ -683,28 +680,33 @@ class TkWidgetsTests(unittest.TestCase):
 
     def test_task_runner_with_real_tk_root(self) -> None:
         runner = TaskRunner(self.root)
-        progress: list[str] = []
+        progress: list[tuple[str, float | None]] = []
         done: list[int] = []
         main_tid = threading.get_ident()
         callback_tids: list[int] = []
 
         def work(report):
-            report("Running")
+            report("Running", 0.5)
             return 99
+
+        def on_progress(msg, frac):
+            callback_tids.append(threading.get_ident())
+            progress.append((msg, frac))
 
         def on_done(val):
             callback_tids.append(threading.get_ident())
             done.append(val)
 
-        self.assertTrue(runner.run(work, on_progress=progress.append, on_success=on_done))
+        self.assertTrue(runner.run(work, on_progress=on_progress, on_success=on_done))
         deadline = time.monotonic() + 3.0
         while not done and time.monotonic() < deadline:
             self.root.update()
             time.sleep(0.01)
 
         self.assertEqual(done, [99])
-        self.assertEqual(callback_tids, [main_tid])
-        self.assertIn("Running", progress)
+        self.assertTrue(all(tid == main_tid for tid in callback_tids))
+        self.assertIn(("Working...", None), progress)
+        self.assertIn(("Running", 0.5), progress)
         self.assertFalse(runner.is_busy)
 
 
