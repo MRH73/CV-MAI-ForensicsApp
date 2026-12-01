@@ -4,10 +4,12 @@ from __future__ import annotations
 import tkinter as tk
 import re
 from tkinter import filedialog, ttk
-from typing import Callable, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
-from forensics_app.tools.base import ResultArtifact
 from forensics_app.ui.image_view import ImageView
+
+if TYPE_CHECKING:
+    from forensics_app.tools.base import ResultArtifact
 
 
 class AnalysisView(ttk.Frame):
@@ -21,7 +23,7 @@ class AnalysisView(ttk.Frame):
         self.heading = ttk.Label(self, text="", font=("TkDefaultFont", 14, "bold")); self.heading.pack(anchor="w", pady=(6, 0))
         self.subtitle = ttk.Label(self, text=""); self.subtitle.pack(anchor="w")
         self.viewer = ImageView(self)
-        self.actions = ttk.Frame(self); self.actions.pack(fill="x")
+        self.actions = ttk.Frame(self); self.actions.pack(side="bottom", fill="x")
         self.save_button = ttk.Button(self.actions, text="Save PNG…", command=self._save); self.save_button.pack(side="left")
         self.promote_button = ttk.Button(self.actions, text="Promote to Working Image", command=self._promote); self.promote_button.pack(side="right")
         for widget, style_name in ((self.tabs, "Toolbar.TFrame"), (self.heading, "Title.TLabel"),
@@ -48,7 +50,7 @@ class AnalysisView(ttk.Frame):
         if len(self._artifacts) > 1:
             for i, artifact in enumerate(self._artifacts):
                 ttk.Button(self.tabs, text=artifact.title, command=lambda i=i:self._select(i)).pack(side="left", padx=2)
-        self.viewer.pack(fill="both", expand=True, pady=6, before=self.actions)
+        self.viewer.pack(fill="both", expand=True, pady=6)
         self.save_button.pack(side="left", in_=self.actions)
         self._select(0)
 

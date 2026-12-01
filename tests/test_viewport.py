@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tkinter as tk
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -64,6 +65,22 @@ class TkSmokeTests(unittest.TestCase):
         view.show(None); self.assertEqual(view.telemetry.cget("text"),"No image loaded")
         old=view._empty_widgets[0]; view._render(); self.assertFalse(old.winfo_exists())
         view.destroy()
+        event=type("Event",(),{"widget":self.root})()
+        view._space_down(event); view._space_up(event)
+
+    def test_space_peek_overrides_split_and_is_safe_after_destroy(self):
+        view=ImageView(self.root); view.pack()
+        original=Image.new("RGB",(8,8),(255,0,0)); current=Image.new("RGB",(8,8),(0,0,255))
+        view.show(current,original=original); view.compare.set("Split"); view._peek=True
+        with patch("forensics_app.ui.image_view.compose_split_preview", side_effect=AssertionError("split should be suppressed")):
+            view._render()
+        texts=[view.canvas.itemcget(item,"text") for item in view.canvas.find_all()
+               if view.canvas.type(item)=="text"]
+        self.assertNotIn("Processed",texts)
+        self.assertEqual(len([item for item in view.canvas.find_all() if view.canvas.type(item)=="line"]),0)
+        view.destroy()
+        event=type("Event",(),{"widget":self.root})()
+        view._space_down(event); view._space_up(event)
 
     def test_analysis_view_artifacts(self):
         view=AnalysisView(self.root); view.pack()

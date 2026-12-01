@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import tkinter as tk
 from tkinter import ttk
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from PIL import Image, ImageTk
 
@@ -20,7 +20,8 @@ except ImportError:
     }
     get_fonts = None
 
-from forensics_app.tools.base import LegendItem
+if TYPE_CHECKING:
+    from forensics_app.tools.base import LegendItem
 
 
 def compute_fit_zoom(image_size: tuple[int, int], canvas_size: tuple[int, int], padding: int = 24) -> float:
@@ -82,6 +83,7 @@ class ImageView(ttk.Frame):
         self._split_ratio = .5
         self._busy = ""
         self._peek = False
+        self._destroyed = False
         self._empty_widgets: list[tk.Widget] = []
         self.toolbar = ttk.Frame(self)
         self.toolbar.pack(fill="x", pady=(0, 4))
@@ -110,7 +112,12 @@ class ImageView(ttk.Frame):
         self.canvas.bind("<Button-5>", lambda e: self._zoom_at(e.x, e.y, 1 / 1.15))
         self.bind_all("<KeyPress-space>", self._space_down, add="+")
         self.bind_all("<KeyRelease-space>", self._space_up, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self.show(None)
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self:
+            self._destroyed = True
 
     def set_open_handler(self, cb): self.on_open_request = cb
     def set_quick_actions(self, actions): self.quick_actions = tuple(actions); self._render()
@@ -153,10 +160,18 @@ class ImageView(ttk.Frame):
         self.after_idle(self._render)
     def _toggle_zoom(self, _e): self.fit() if abs(self._zoom - 1.0) <= 0.02 else self.one_to_one()
     def _space_down(self, e):
-        if isinstance(e.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, ttk.Spinbox)) or self._original is None or not self.winfo_ismapped(): return
+        if self._destroyed or isinstance(e.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, ttk.Spinbox, tk.Spinbox)) or self._original is None: return
+        try:
+            if not self.winfo_exists() or not self.winfo_ismapped(): return
+        except tk.TclError:
+            return
         self._peek = True; self._render()
     def _space_up(self, e):
-        if isinstance(e.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, ttk.Spinbox)) or self._original is None or not self.winfo_ismapped(): return
+        if self._destroyed or isinstance(e.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, ttk.Spinbox, tk.Spinbox)) or self._original is None: return
+        try:
+            if not self.winfo_exists() or not self.winfo_ismapped(): return
+        except tk.TclError:
+            return
         self._peek = False; self._render()
     def _press(self, e):
         if self._source is None: return
@@ -205,9 +220,10 @@ class ImageView(ttk.Frame):
                 self.canvas.create_window(w/2,h*.75+i*30,window=action); self._empty_widgets.append(action)
             self.telemetry.configure(text="No image loaded")
         else:
-            src=self._original if (self.compare.get()=="Original" or self._peek) and self._original else self._source
-            if self.compare.get()=="Split" and self._original: src=compose_split_preview(self._original,self._source,self._split_ratio)
-            iw,ih=src.size; sw=max(1,round(iw*self._zoom)); sh=max(1,round(ih*self._zoom))
+            src=self._original if self._peek and self._original else (self._original if self.compare.get()=="Original" and self._original else self._source)
+            split_active = self.compare.get()=="Split" and self._original is not None and not self._peek
+            if split_active: src=compose_split_preview(self._original,self._source,self._split_ratio)
+            iw,ih=src.size
             cx=(w-iw*self._zoom)/2+self._pan[0]; cy=(h-ih*self._zoom)/2+self._pan[1]
             # Crop before resampling when zoomed: only render the visible source rectangle.
             x0=max(0,int((-cx)/self._zoom)); y0=max(0,int((-cy)/self._zoom)); x1=min(iw,int((w-cx)/self._zoom)+1); y1=min(ih,int((h-cy)/self._zoom)+1)
@@ -215,7 +231,7 @@ class ImageView(ttk.Frame):
                 crop=src.crop((x0,y0,x1,y1)); resample=Image.Resampling.NEAREST if self._zoom>=2 else (Image.Resampling.BILINEAR if active else Image.Resampling.LANCZOS)
                 preview=crop.resize((max(1,round(crop.width*self._zoom)),max(1,round(crop.height*self._zoom))),resample)
                 self._photo=ImageTk.PhotoImage(preview); self.canvas.create_image(cx+x0*self._zoom,cy+y0*self._zoom,image=self._photo,anchor="nw")
-            if self.compare.get()=="Split" and self._original:
+            if split_active:
                 self.canvas.create_line(self._split_x(),0,self._split_x(),h,fill=COLORS["accent_primary"],width=2)
                 self.canvas.create_rectangle(12,10,82,32,fill=COLORS["bg_elevated"],outline=COLORS["border_subtle"])
                 self.canvas.create_text(47,21,text="Original",fill=COLORS["text_primary"])
