@@ -15,13 +15,26 @@ from matplotlib.figure import Figure
 from skimage import color, feature
 
 from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
+from forensics_app.tools.base import ForensicsTool, LegendItem, ToolResult
+
+try:  # Darkroom theme styling; degrade gracefully when unavailable.
+    from forensics_app.ui.theme import apply_theme
+except Exception:  # pragma: no cover - defensive import guard
+    apply_theme = None  # type: ignore[assignment]
 
 
 class _CornerDetectionDialog(simpledialog.Dialog):
     def __init__(self, parent: tk.Misc) -> None:
         self.result: tuple[str, float | None, str] | None = None
         super().__init__(parent, title="Corner detection")
+
+    def _apply_darkroom_theme(self) -> None:
+        """Apply Precision Forensic Darkroom styling gracefully; never break tests."""
+        try:
+            if apply_theme is not None:
+                apply_theme(self)
+        except Exception:
+            pass
 
     def body(self, master: tk.Misc) -> tk.Widget:
         self.method = tk.StringVar(value="FAST")
@@ -54,6 +67,7 @@ class _CornerDetectionDialog(simpledialog.Dialog):
         self.threshold_entry = ttk.Entry(frame, textvariable=self.threshold)
         self.threshold_entry.grid(row=2, column=1)
         self._update_fields()
+        self._apply_darkroom_theme()
         return method_input
 
     def _update_fields(self, event=None) -> None:
@@ -88,9 +102,19 @@ class _CornerDetectionDialog(simpledialog.Dialog):
 
 class CornerDetectionTool(ForensicsTool):
     tool_id = "corner_detection"
-    title = "Corner detection"
-    category = "Detection"
+    title = "Corner detection (FAST / Harris)"
+    category = "Features & Matching"
     description = "Show FAST or Harris responses, or corners with a configurable peak threshold."
+    keywords = (
+        "corner detection",
+        "fast",
+        "harris",
+        "corner response",
+        "peaks",
+        "keypoints",
+        "response map",
+    )
+    tool_kind = "overlay"
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
         # MainWindow checks that an image is loaded before running this tool.
@@ -115,6 +139,7 @@ class CornerDetectionTool(ForensicsTool):
             return ToolResult(
                 image=self._visualize(response),
                 message="Displayed corner response map.",
+                output_kind="overlay",
                 details={"Method": method, "Output": output_mode},
             )
 
@@ -134,12 +159,13 @@ class CornerDetectionTool(ForensicsTool):
         return ToolResult(
             image=output,
             message="Detected corners successfully.",
+            output_kind="overlay",
+            legend=(LegendItem("Corner", "#EF4444"),),
             details={
                 "Method": method, "Output": output_mode,
                 "Peak threshold": threshold, "Corners": len(points),
             },
         )
-
 
     # helper function to visualize the response or corners on the grayscale image
 

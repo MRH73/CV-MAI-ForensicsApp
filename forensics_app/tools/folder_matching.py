@@ -5,139 +5,158 @@ to find the best matching image using RANSAC, and visualizes the matches.
 
 from __future__ import annotations
 
-import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Any, Callable
+import tkinter as tk
 
 import numpy as np
 from PIL import Image
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
-from skimage import color, feature
+from skimage import feature
 from skimage.measure import ransac
 from skimage.transform import ProjectiveTransform
 
-from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
+from forensics_app.core import DocumentSnapshot, ImageDocument
+from forensics_app.core.formats import IMAGE_EXTENSIONS
+from forensics_app.tools.base import ForensicsTool, LegendItem, ResultArtifact, ToolResult
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
 from .matching import _load_gray
 
 # Valid extensions to filter files when iterating through the directory
-VALID_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+VALID_EXTENSIONS = IMAGE_EXTENSIONS
 MIN_RANSAC_INLIERS = 4
 DEFAULT_MIN_INLIERS = 8
 
 
-class _FolderMatchingDialog(simpledialog.Dialog):
-    def __init__(self, parent: tk.Misc) -> None:
-        self.result: tuple[str, int, float, int] | None = None
-        self.target_dir = tk.StringVar()
-        self.n_keypoints = tk.StringVar(value="2000")
-        self.max_ratio = tk.StringVar(value="0.8")
-        self.min_inliers = tk.StringVar(value=str(DEFAULT_MIN_INLIERS))
-        super().__init__(parent, title="Lookup closest image in folder")
+class FolderMatchingTool(ForensicsTool):
+    tool_id = "folder_feature_matching"
+    title = "Folder image search (RANSAC)"
+    category = "Features & Matching"
+    description = "Find the best matching image in a folder using ORB and RANSAC."
+    keywords = (
+        "folder matching",
+        "image search",
+        "orb",
+        "ransac",
+        "closest match",
+        "feature matching",
+    )
+    tool_kind = "artifact"
+    supports_async = True
+    is_heavy = True
 
-    def body(self, master: tk.Misc) -> tk.Widget:
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> Any:
+        """Open the folder-matching dialog on the UI thread; ``None`` on cancel."""
+        assert document.current is not None
 
-        # Target Directory
-        ttk.Label(frame, text="Target folder:").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(0, 10))
-        ttk.Entry(frame, textvariable=self.target_dir, state="readonly", width=40).grid(row=1, column=1, sticky="ew",
-                                                                                        pady=(0, 10))
-        ttk.Button(frame, text="Open folder", command=self._choose_target).grid(row=1, column=2, padx=(10, 0),
-                                                                                pady=(0, 10))
+        fields: list[FieldSpec] = [
+            FieldSpec(
+                name="target_dir",
+                label="Target folder",
+                kind="folder",
+                required=True,
+                must_exist=True,
+            ),
+            FieldSpec(
+                name="n_keypoints",
+                label=f"Number of keypoints (integer >= {MIN_RANSAC_INLIERS})",
+                kind="int",
+                default=2000,
+                min_val=MIN_RANSAC_INLIERS,
+            ),
+            FieldSpec(
+                name="max_ratio",
+                label="Max ratio (0.1 - 1.0)",
+                kind="float",
+                default=0.8,
+                min_val=0.1,
+                max_val=1.0,
+            ),
+            FieldSpec(
+                name="min_inliers",
+                label=f"Minimum inliers ({MIN_RANSAC_INLIERS} - number of keypoints)",
+                kind="int",
+                default=DEFAULT_MIN_INLIERS,
+                min_val=MIN_RANSAC_INLIERS,
+            ),
+        ]
 
-        # Keypoints
-        ttk.Label(frame, text=f"Number of keypoints (integer >= {MIN_RANSAC_INLIERS}):").grid(
-            row=2, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.n_keypoints).grid(row=2, column=1, columnspan=2, sticky="ew", pady=(0, 10))
-
-        # Ratio
-        ttk.Label(frame, text="Max ratio (0.1 - 1.0):").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=(0, 10))
-        ttk.Entry(frame, textvariable=self.max_ratio).grid(row=3, column=1, columnspan=2, sticky="ew", pady=(0, 10))
-
-        # Minimum geometrically consistent feature matches
-        ttk.Label(
-            frame,
-            text=f"Minimum inliers ({MIN_RANSAC_INLIERS} - number of keypoints):",
-        ).grid(row=4, column=0, sticky="w", padx=(0, 10), pady=(0, 10))
-        ttk.Entry(frame, textvariable=self.min_inliers).grid(
-            row=4, column=1, columnspan=2, sticky="ew", pady=(0, 10)
-        )
-
-        return frame
-
-    def _choose_target(self) -> None:
-        path = filedialog.askdirectory(title="Select target folder", parent=self)
-        if path:
-            self.target_dir.set(path)
-
-    def validate(self) -> bool:
-        try:
-            if not self.target_dir.get():
-                raise ValueError("Select a target folder.")
-            n_keypoints = int(self.n_keypoints.get())
-            if n_keypoints < MIN_RANSAC_INLIERS:
-                raise ValueError(
-                    f"Number of keypoints must be at least {MIN_RANSAC_INLIERS}."
-                )
-            if not (0.1 <= float(self.max_ratio.get()) <= 1.0):
-                raise ValueError("Max ratio must be a number between 0.1 and 1.0.")
-            min_inliers = int(self.min_inliers.get())
+        def validate(values: dict[str, Any]) -> str | None:
+            n_keypoints = int(values["n_keypoints"])
+            min_inliers = int(values["min_inliers"])
             if not (MIN_RANSAC_INLIERS <= min_inliers <= n_keypoints):
-                raise ValueError(
+                return (
                     f"Minimum inliers must be between {MIN_RANSAC_INLIERS} "
                     "and the number of keypoints."
                 )
-        except ValueError as error:
-            messagebox.showinfo("Invalid input", str(error), parent=self)
-            return False
-        return True
+            return None
 
-    def apply(self) -> None:
-        self.result = (
-            self.target_dir.get(),
-            int(self.n_keypoints.get()),
-            float(self.max_ratio.get()),
-            int(self.min_inliers.get()),
+        dialog = ToolFormDialog(
+            parent,
+            title="Folder image search (RANSAC)",
+            fields=fields,
+            validator=validate,
         )
 
-
-class FolderMatchingTool(ForensicsTool):
-    tool_id = "folder_feature_matching"
-    title = "Lookup closest image in folder"
-    category = "Detection"
-    description = "Find the best matching image in a folder using ORB and RANSAC."
-
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
-        assert document.current is not None
-
-        dialog = _FolderMatchingDialog(parent)
         if dialog.result is None:
             return None
 
-        target_dir_path, n_keypoints, max_ratio, min_inliers = dialog.result
-        target_folder = Path(target_dir_path)
+        values = dialog.result
+        return {
+            "target_dir": str(values["target_dir"]),
+            "n_keypoints": int(values["n_keypoints"]),
+            "max_ratio": float(values["max_ratio"]),
+            "min_inliers": int(values["min_inliers"]),
+        }
+
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        """Worker-thread entry point; performs no UI interaction."""
+        current = document.current
+        if current is None:
+            raise ValueError("No image loaded.")
+
+        target_folder = Path(str(params["target_dir"]))
+        n_keypoints = int(params["n_keypoints"])
+        max_ratio = float(params["max_ratio"])
+        min_inliers = int(params["min_inliers"])
 
         # Extract features from reference (using leveled size)
-        gray_ref = _load_gray(document.current)
+        gray_ref = _load_gray(current)
         extractor = feature.ORB(n_keypoints=n_keypoints)
 
         try:
             extractor.detect_and_extract(gray_ref)
             keypoints_ref, descriptors_ref = extractor.keypoints, extractor.descriptors
         except RuntimeError:
-            return ToolResult(message="No keypoints found in the reference image.")
+            return ToolResult(message="No keypoints found in the reference image.", output_kind="analysis")
 
         if descriptors_ref is None or len(descriptors_ref) == 0:
-            return ToolResult(message="Not enough descriptors found in the reference image.")
+            return ToolResult(message="Not enough descriptors found in the reference image.", output_kind="analysis")
 
-        reference_name = "reference"
+        reference_name = "Unknown"
         reference_path = None
         if getattr(document, "path", None) is not None:
             reference_path = Path(document.path).resolve()
             reference_name = Path(document.path).name
+
+        # Collect candidate files up front so progress can report totals.
+        candidates: list[Path] = []
+        for file_path in sorted(target_folder.iterdir()):
+            if not file_path.is_file():
+                continue
+            if file_path.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            if reference_path is not None and file_path.resolve() == reference_path:
+                continue
+            candidates.append(file_path)
+
+        total = len(candidates)
 
         best_inliers_count = -1
         best_image_path = None
@@ -147,11 +166,9 @@ class FolderMatchingTool(ForensicsTool):
         best_gray_tgt = None
 
         # Iterate over folder
-        for file_path in target_folder.iterdir():
-            if file_path.suffix.lower() not in VALID_EXTENSIONS:
-                continue
-            if reference_path is not None and file_path.resolve() == reference_path:
-                continue
+        for idx, file_path in enumerate(candidates, start=1):
+            if progress:
+                progress(f"Scanning {idx}/{total}: {file_path.name}", idx / total)
 
             try:
                 with Image.open(file_path) as tgt:
@@ -211,8 +228,8 @@ class FolderMatchingTool(ForensicsTool):
                 "No similar image was found in the selected folder. "
                 "Try lowering the minimum inliers or using a more detailed reference image."
             )
-            messagebox.showinfo("No similar image found", message, parent=parent)
-            return ToolResult(message=message)
+            # No-match is a valid analysis result, not a blocking dialog.
+            return ToolResult(message=message, output_kind="analysis")
 
         # Visualize
         output = self._visualize(
@@ -223,12 +240,36 @@ class FolderMatchingTool(ForensicsTool):
         return ToolResult(
             image=output,
             message=f"Best match found: {best_image_path.name} ({best_inliers_count} inliers)",
-            details={
-                "Reference": document.path.name if document.path else "Unknown",
+            output_kind="artifact",
+            artifacts=(
+                ResultArtifact(
+                    title=f"Closest Match: {best_image_path.name}",
+                    image=output,
+                    kind="comparison",
+                    subtitle=f"{best_inliers_count} RANSAC inliers",
+                    promotable=True,
+                ),
+            ),
+            highlights={
                 "Best Match": best_image_path.name,
-                "Inliers": best_inliers_count,
+                "Inliers": str(best_inliers_count),
+            },
+            legend=(
+                LegendItem("RANSAC inliers", "#22C55E"),
+                LegendItem("Outliers", "#EF4444"),
+            ),
+            details={
+                "Reference": reference_name,
+                "Best Match": best_image_path.name,
+                "Inliers": int(best_inliers_count),
             },
         )
+
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)
 
     def _visualize(self, gray1, gray2, keypoints1, keypoints2, matches, inliers):
         h1, w1 = gray1.shape

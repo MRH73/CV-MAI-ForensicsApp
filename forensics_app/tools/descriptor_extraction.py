@@ -16,13 +16,26 @@ from matplotlib.figure import Figure
 from skimage import color, feature
 
 from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
+from forensics_app.tools.base import ForensicsTool, ToolResult
+
+try:  # Darkroom theme styling; degrade gracefully when unavailable.
+    from forensics_app.ui.theme import apply_theme
+except Exception:  # pragma: no cover - defensive import guard
+    apply_theme = None  # type: ignore[assignment]
 
 
 class _DescriptorExtractionDialog(simpledialog.Dialog):
     def __init__(self, parent: tk.Misc) -> None:
         self.result: tuple[str, dict[str, int | float]] | None = None
         super().__init__(parent, title="Descriptor extraction")
+
+    def _apply_darkroom_theme(self) -> None:
+        """Apply Precision Forensic Darkroom styling gracefully; never break tests."""
+        try:
+            if apply_theme is not None:
+                apply_theme(self)
+        except Exception:
+            pass
 
     def body(self, master: tk.Misc) -> tk.Widget:
         self.method = tk.StringVar(value="ORB")
@@ -61,6 +74,7 @@ class _DescriptorExtractionDialog(simpledialog.Dialog):
             self.sift_entries.append(entry)
 
         self._update_fields()
+        self._apply_darkroom_theme()
         return method_input
 
     def _update_fields(self, event=None) -> None:
@@ -109,9 +123,18 @@ class _DescriptorExtractionDialog(simpledialog.Dialog):
 
 class DescriptorExtractionTool(ForensicsTool):
     tool_id = "descriptor_extraction"
-    title = "Descriptor extraction"
-    category = "Detection"
+    title = "Keypoint descriptors (ORB / SIFT)"
+    category = "Features & Matching"
     description = "Extract ORB or SIFT descriptors and visualize the detected keypoints."
+    keywords = (
+        "orb",
+        "sift",
+        "keypoint descriptors",
+        "feature extraction",
+        "binary descriptors",
+        "local features",
+    )
+    tool_kind = "overlay"
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
         # MainWindow checks that an image is loaded before running this tool.
@@ -159,6 +182,7 @@ class DescriptorExtractionTool(ForensicsTool):
         return ToolResult(
             image=output,
             message="Extracted descriptors successfully.",
+            output_kind="overlay",
             details={
                 "Method": method, **parameters,
                 "Keypoints": len(keypoints),

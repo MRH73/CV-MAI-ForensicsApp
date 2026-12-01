@@ -5,8 +5,9 @@ with a target image, visualizing the connected correspondences.
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any, Callable
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 from PIL import Image
@@ -15,9 +16,10 @@ from matplotlib.figure import Figure
 from skimage import color, feature
 from skimage.feature import match_descriptors, plot_matched_features
 
-from forensics_app.core import ImageDocument
-from forensics_app.ui.main_window import OPEN_TYPES
-from .base import ForensicsTool, ToolResult
+from forensics_app.core import DocumentSnapshot, ImageDocument
+from forensics_app.core.formats import OPEN_TYPES
+from forensics_app.tools.base import ForensicsTool, LegendItem, ResultArtifact, ToolResult
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
 
 WORK_SIZE = 640
 
@@ -32,101 +34,88 @@ def _load_gray(image: Image.Image) -> np.ndarray:
     return color.rgb2gray(np.asarray(rgb))
 
 
-class _FeatureMatchingDialog(simpledialog.Dialog):
-    def __init__(self, parent: tk.Misc) -> None:
-        self.result: tuple[str, int, float] | None = None
-        self.target = tk.StringVar()
-        self.n_keypoints = tk.StringVar(value="200")
-        self.max_ratio = tk.StringVar(value="0.8")
-        super().__init__(parent, title="Matching with second image")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        # Row 1: Target Image
-        ttk.Label(frame, text="Target image:").grid(
-            row=1, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.target, state="readonly", width=40).grid(
-            row=1, column=1, sticky="ew", pady=(0, 10)
-        )
-        ttk.Button(frame, text="Open image", command=self._choose_target).grid(
-            row=1, column=2, padx=(10, 0), pady=(0, 10)
-        )
-
-        # Row 2: ORB maximum number of keypoints
-        ttk.Label(frame, text="Number of keypoints (integer >= 1):").grid(
-            row=2, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.n_keypoints).grid(
-            row=2, column=1, columnspan=2, sticky="ew", pady=(0, 10)
-        )
-
-        # Row 3: Lowe's ratio test threshold
-        ttk.Label(frame, text="Max ratio (0.1 - 1.0):").grid(
-            row=3, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.max_ratio).grid(
-            row=3, column=1, columnspan=2, sticky="ew", pady=(0, 10)
-        )
-
-        return frame
-
-    def _choose_target(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Select target image", filetypes=OPEN_TYPES, parent=self
-        )
-        if path:
-            self.target.set(path)
-
-    def validate(self) -> bool:
-        try:
-            if not self.target.get():
-                raise ValueError("Select a target image.")
-
-            try:
-                kps = int(self.n_keypoints.get())
-            except:
-                raise ValueError("Number of keypoints must be an integer.")
-            if kps <= 0:
-                raise ValueError("Number of keypoints must be a positive integer.")
-
-            try:
-                ratio = float(self.max_ratio.get())
-            except:
-                raise ValueError("Max ratio must be a number between 0.1 and 1.0.")
-            if not (0.1 <= ratio <= 1.0):
-                raise ValueError("Max ratio must be a number between 0.1 and 1.0.")
-
-        except ValueError as error:
-            messagebox.showinfo("Invalid input", str(error), parent=self)
-            return False
-        return True
-
-    def apply(self) -> None:
-        self.result = (
-            self.target.get(),
-            int(self.n_keypoints.get()),
-            float(self.max_ratio.get()),
-        )
-
-
 class FeatureMatchingTool(ForensicsTool):
     tool_id = "feature_matching"
-    title = "Matching with second image"
-    category = "Detection"
+    title = "Image feature matching"
+    category = "Features & Matching"
     description = "Extract ORB descriptors and visualize matches with a target image."
+    keywords = (
+        "orb",
+        "feature matching",
+        "descriptor matching",
+        "correspondences",
+        "lowe ratio",
+        "match descriptors",
+    )
+    tool_kind = "artifact"
+    supports_async = True
+    is_heavy = True
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> Any:
+        """Open the feature-matching dialog on the UI thread; ``None`` on cancel."""
         # MainWindow checks that an image is loaded before running this tool
         assert document.current is not None
 
-        dialog = _FeatureMatchingDialog(parent)
+        fields: list[FieldSpec] = [
+            FieldSpec(
+                name="target_path",
+                label="Target image",
+                kind="file",
+                required=True,
+                must_exist=True,
+                filetypes=OPEN_TYPES,
+            ),
+            FieldSpec(
+                name="n_keypoints",
+                label="Number of keypoints (integer >= 1)",
+                kind="int",
+                default=200,
+                min_val=1,
+            ),
+            FieldSpec(
+                name="max_ratio",
+                label="Max ratio (0.1 - 1.0)",
+                kind="float",
+                default=0.8,
+                min_val=0.1,
+                max_val=1.0,
+                hint="Lowe's ratio test threshold.",
+            ),
+        ]
+
+        dialog = ToolFormDialog(
+            parent,
+            title="Image feature matching",
+            fields=fields,
+        )
+
         if dialog.result is None:
             return None
 
-        target_path, n_keypoints, max_ratio = dialog.result
+        values = dialog.result
+        return {
+            "target_path": str(values["target_path"]),
+            "n_keypoints": int(values["n_keypoints"]),
+            "max_ratio": float(values["max_ratio"]),
+        }
+
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        """Worker-thread entry point; performs no UI interaction."""
+        current = document.current
+        if current is None:
+            raise ValueError("No image loaded.")
+
+        target_path = str(params["target_path"])
+        n_keypoints = int(params["n_keypoints"])
+        max_ratio = float(params["max_ratio"])
+
+        if progress:
+            progress("Opening target image…", None)
 
         # Open target image
         try:
@@ -136,14 +125,17 @@ class FeatureMatchingTool(ForensicsTool):
             return ToolResult(message=f"Could not open target image: {error}")
 
         # Check that both images satisfy the minimum size requirement for ORB
-        if min(document.current.size) < 7 or min(target_image.size) < 7:
+        if min(current.size) < 7 or min(target_image.size) < 7:
             return ToolResult(
                 message="Use images at least 7 x 7 pixels for descriptors."
             )
 
         # Convert both images to grayscale
-        gray1 = _load_gray(document.current)
+        gray1 = _load_gray(current)
         gray2 = _load_gray(target_image)
+
+        if progress:
+            progress("Extracting ORB keypoints…", None)
 
         # Initialize ORB extractor with the configured number of keypoints.
         extractor = feature.ORB(n_keypoints=n_keypoints)
@@ -176,6 +168,9 @@ class FeatureMatchingTool(ForensicsTool):
                 },
             )
 
+        if progress:
+            progress("Matching descriptors…", None)
+
         # Match descriptors with cross_check
         matches = match_descriptors(
             descriptors1, descriptors2, cross_check=True, max_ratio=max_ratio, metric="hamming"
@@ -192,15 +187,43 @@ class FeatureMatchingTool(ForensicsTool):
 
         # Draw the images side by side with line connections between matching keypoints
         output = self._visualize(gray1, gray2, keypoints1, keypoints2, matches)
+
+        if progress:
+            progress("Feature matching complete.", 1.0)
+
         return ToolResult(
             image=output,
             message="Feature matching completed.",
+            output_kind="artifact",
+            artifacts=(
+                ResultArtifact(
+                    title=f"ORB Matches ({len(matches)})",
+                    image=output,
+                    kind="comparison",
+                    subtitle=f"Target: {Path(target_path).name} · max ratio {max_ratio:g}",
+                    promotable=True,
+                ),
+            ),
+            highlights={
+                "Matches": str(len(matches)),
+                "Keypoints": str(n_keypoints),
+            },
+            legend=(
+                LegendItem("Keypoints", "#EF4444"),
+                LegendItem("Correspondences", "#22C55E"),
+            ),
             details={
                 "Keypoints": n_keypoints,
                 "Matches": len(matches),
                 "Max ratio": max_ratio,
             },
         )
+
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)
 
     def _visualize(
             self,
