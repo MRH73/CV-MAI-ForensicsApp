@@ -19,6 +19,15 @@ class ToolRegistry:
             raise ValueError(f"Duplicate tool id: {tool.tool_id}")
         self._tools[tool.tool_id] = tool
 
+    def get(self, tool_id: str) -> ForensicsTool | None:
+        return self._tools.get(tool_id)
+
+    def search(self, query: str) -> tuple[ForensicsTool, ...]:
+        needle = query.strip().casefold()
+        if not needle:
+            return self.all()
+        return tuple(tool for tool in self._tools.values() if any(needle in str(value).casefold() for value in (tool.title, tool.category, tool.description, tool.tool_id, *tool.keywords)))
+
     def all(self) -> tuple[ForensicsTool, ...]:
         return tuple(self._tools.values())
 

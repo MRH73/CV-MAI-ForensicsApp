@@ -5,18 +5,22 @@ the weights in models/, and projects them onto 2D with t-SNE and/or UMAP.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from typing import Any, Callable
 
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
+from forensics_app.core import DocumentSnapshot, ImageDocument, MODEL_CACHE
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+from forensics_app.ui.passport_viewer import show_passport_window
+from forensics_app.ui.theme import style_matplotlib_figure
+from .base import ForensicsTool, ResultArtifact, ToolResult
 from .model_classification import (
     MODEL_FOLDER, WEIGHTS_SUFFIX, available_weights, build_cnn, load_passport,
 )
@@ -69,7 +73,11 @@ def extract_test_features(weights_path: Path, num_classes: int) -> tuple[np.ndar
         raise RuntimeError("TensorFlow is required to extract CNN features.") from error
 
     _, passport = load_passport(weights_path)
-    model = build_cnn(weights_path, num_classes, passport["architecture"])
+    architecture = passport["architecture"]
+    model = MODEL_CACHE.get_or_load(
+        ("cnn", str(weights_path), architecture),
+        lambda: build_cnn(weights_path, num_classes, architecture),
+    )
     # The first call downloads CIFAR-10 (~170 MB) to ~/.keras/datasets; later calls reuse it.
     (_, _), (x_test, y_test) = cifar10.load_data()
     # Input of the final classification layer: the feature vector the classifier sees
@@ -148,8 +156,10 @@ def project(features: np.ndarray, method: str) -> np.ndarray:
 def plot_projections(projections: dict[str, np.ndarray], labels: np.ndarray,
                      class_names: list[str]) -> Image.Image:
     figure = Figure(figsize=(6.5 * len(projections), 6), layout="constrained")
+    axes_list = []
     for index, (method, points) in enumerate(projections.items()):
         axes = figure.add_subplot(1, len(projections), index + 1)
+        axes_list.append(axes)
         # One colour per class, so clusters of the same class are easy to spot.
         for label, name in enumerate(class_names):
             mask = labels == label
@@ -158,115 +168,199 @@ def plot_projections(projections: dict[str, np.ndarray], labels: np.ndarray,
         # The axes of t-SNE and UMAP have no units; only distances between points matter.
         axes.set_xticks([])
         axes.set_yticks([])
-    axes.legend(loc="center left", bbox_to_anchor=(1.0, 0.5), markerscale=3, frameon=False)
+    if axes_list:
+        axes_list[-1].legend(loc="center left", bbox_to_anchor=(1.0, 0.5), markerscale=3, frameon=True)
+    style_matplotlib_figure(figure, axes_list)
     canvas = FigureCanvasAgg(figure)
     canvas.draw()
     return Image.frombuffer("RGBA", canvas.get_width_height(), canvas.buffer_rgba()).convert("RGB")
 
 
-class _ProjectionDialog(simpledialog.Dialog):
-    def __init__(self, parent: tk.Misc, models: list[Path]) -> None:
-        self.models = models
-        self.result: tuple[Path, str, str, int] | None = None
-        super().__init__(parent, title="Feature projection")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        self.model_name = tk.StringVar(value=self.models[0].name)
-        self.mode = tk.StringVar()
-        self._update_mode()
-        self.method = tk.StringVar(value=METHODS[2])
-        self.points = tk.StringVar(value=str(DEFAULT_POINTS))
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-        # Row 1: weights of the CNN that produces the features.
-        ttk.Label(frame, text="Weights from models/:").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        model = ttk.Combobox(
-            frame, textvariable=self.model_name, state="readonly", width=45,
-            values=[path.name for path in self.models],
-        )
-        model.grid(row=0, column=1, sticky="w", pady=5)
-        model.bind("<<ComboboxSelected>>", self._update_mode)
-        # Row 2: extract once (needs TensorFlow) or reuse the saved .npz.
-        ttk.Label(frame, text="Features:").grid(row=1, column=0, sticky="w", pady=5)
-        ttk.Combobox(frame, textvariable=self.mode, state="readonly", values=MODES, width=45).grid(
-            row=1, column=1, sticky="w", pady=5,
-        )
-        # Row 3: projection method.
-        ttk.Label(frame, text="Projection:").grid(row=2, column=0, sticky="w", pady=5)
-        ttk.Combobox(frame, textvariable=self.method, state="readonly", values=METHODS, width=45).grid(
-            row=2, column=1, sticky="w", pady=5,
-        )
-        # Row 4: fewer points are faster; t-SNE on all 10000 can take minutes.
-        ttk.Label(frame, text=f"Points (10-{TEST_SIZE}):").grid(row=3, column=0, sticky="w", pady=5)
-        ttk.Entry(frame, textvariable=self.points, width=10).grid(row=3, column=1, sticky="w", pady=5)
-        return model
-
-    def _update_mode(self, event: tk.Event | None = None) -> None:
-        # Load when the selected model already has features; otherwise extract them.
-        self.mode.set(MODES[0] if features_path(self._weights()).is_file() else MODES[1])
-
-    def _weights(self) -> Path:
-        return next(path for path in self.models if path.name == self.model_name.get())
-
-    def validate(self) -> bool:
-        try:
-            points = int(self.points.get())
-            if not 10 <= points <= TEST_SIZE:
-                raise ValueError(f"Points must be an integer between 10 and {TEST_SIZE}.")
-            if self.mode.get() == MODES[0] and not features_path(self._weights()).is_file():
-                raise ValueError(
-                    f"No {features_path(self._weights()).name} in models/. Extract the features first."
-                )
-        except ValueError as error:
-            messagebox.showinfo("Invalid input", str(error), parent=self)
-            return False
-        return True
-
-    def apply(self) -> None:
-        self.result = (self._weights(), self.mode.get(), self.method.get(), int(self.points.get()))
-
-
 class FeatureProjectionTool(ForensicsTool):
     tool_id = "feature_projection"
-    title = "Feature projection (t-SNE, UMAP)"
-    category = "Deep learning"
-    description = "Extract CNN features of the CIFAR-10 test set and project them onto 2D with t-SNE or UMAP."
+    title = "Embedding projection (t-SNE / UMAP)"
+    category = "Deep Learning & Vision-Language"
+    description = (
+        "Extract or load CNN feature vectors of the CIFAR-10 test set and project them onto 2D "
+        "with t-SNE and/or UMAP."
+    )
     requires_image = False
+    tool_kind = "artifact"
+    keywords = (
+        "embedding",
+        "projection",
+        "t-sne",
+        "tsne",
+        "umap",
+        "features",
+        "cnn",
+        "cifar-10",
+        "manifold",
+        "visualization",
+    )
+    is_heavy = True
+    supports_async = True
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> dict[str, Any] | None:
         models = available_weights()
         if not models:
-            return ToolResult(message=f"No trained CNN weights found in {MODEL_FOLDER}.")
-        dialog = _ProjectionDialog(parent, models)
+            raise RuntimeError(f"No trained CNN weights found in {MODEL_FOLDER}.")
+
+        model_by_name = {path.name: path for path in models}
+        default_mode = MODES[0] if features_path(models[0]).is_file() else MODES[1]
+
+        fields = [
+            FieldSpec(
+                "model_name",
+                "Weights from models/",
+                "choice",
+                default=models[0].name,
+                choices=tuple(path.name for path in models),
+                width=45,
+            ),
+            FieldSpec(
+                "mode",
+                "Features",
+                "choice",
+                default=default_mode,
+                choices=MODES,
+                width=45,
+                hint="Reuse saved .npz features or extract them once from CIFAR-10.",
+            ),
+            FieldSpec(
+                "method",
+                "Projection",
+                "choice",
+                default=METHODS[2],
+                choices=METHODS,
+                width=45,
+            ),
+            FieldSpec(
+                "points",
+                f"Points (10–{TEST_SIZE})",
+                "int",
+                default=DEFAULT_POINTS,
+                min_val=10,
+                max_val=TEST_SIZE,
+                hint="Stratified sample across classes; fewer points project faster.",
+            ),
+        ]
+
+        def _validate(values: dict[str, Any]) -> str | None:
+            weights_path = model_by_name[values["model_name"]]
+            if values["mode"] == MODES[0] and not features_path(weights_path).is_file():
+                return (
+                    f"No {features_path(weights_path).name} in models/. "
+                    "Switch to 'Extract and save features' first."
+                )
+            return None
+
+        def _view_passport(raw_values: dict[str, Any]) -> None:
+            selected = str(raw_values.get("model_name", "")).strip()
+            weights_path = model_by_name.get(selected)
+            if weights_path is None:
+                raise ValueError("Select a CNN weights file first.")
+            passport_file, passport = load_passport(weights_path)
+            show_passport_window(parent, passport_file.name, passport)
+
+        dialog = ToolFormDialog(
+            parent,
+            title=self.title,
+            fields=fields,
+            description=self.description,
+            submit_label="Project",
+            extra_buttons=[("View Model Passport", _view_passport)],
+            validator=_validate,
+        )
         if dialog.result is None:
             return None
-        weights_path, mode, method, points = dialog.result
 
+        return {
+            "weights_path": model_by_name[dialog.result["model_name"]],
+            "mode": str(dialog.result["mode"]),
+            "method": str(dialog.result["method"]),
+            "points": int(dialog.result["points"]),
+        }
+
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        weights_path = Path(params["weights_path"])
+        mode = str(params["mode"])
+        method = str(params["method"])
+        points = int(params["points"])
+
+        if progress:
+            progress(
+                "Loading feature vectors…" if mode == MODES[0] else "Extracting feature vectors…",
+                0.15,
+            )
         features, labels, class_names, message = self.load_or_extract(weights_path, mode)
+
         # A stratified subset keeps every class visible and the projection fast.
         indices = sample_per_class(labels, points)
         features, labels = features[indices], labels[indices]
 
         methods = ("t-SNE", "UMAP") if method == "t-SNE and UMAP" else (method,)
-        projections, timings = {}, {}
-        for name in methods:
+        projections: dict[str, np.ndarray] = {}
+        timings: dict[str, float] = {}
+        for idx, name in enumerate(methods):
+            if progress:
+                frac = 0.35 + (0.45 * idx / len(methods))
+                progress(f"Running {name}…", frac)
             start = time.perf_counter()
             projections[name] = project(features, name)
             timings[name] = time.perf_counter() - start
 
+        if progress:
+            progress("Rendering projection figure…", 0.9)
         figure = plot_projections(projections, labels, class_names)
-        self._show_window(parent, figure, weights_path.name.removesuffix(WEIGHTS_SUFFIX))
+        model_stem = weights_path.name.removesuffix(WEIGHTS_SUFFIX)
+
+        passport_file = None
+        passport = None
+        try:
+            passport_file, passport = load_passport(weights_path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            passport_file, passport = None, None
+
+        if progress:
+            progress("Projection complete.", 1.0)
         return ToolResult(
             message=f"{message} Projected {len(labels)} points with {method}.",
             details={
                 "Weights": weights_path.name,
                 "Features file": features_path(weights_path).name,
-                "Feature size": features.shape[1],
+                "Feature size": int(features.shape[1]),
                 "Projected points": len(labels),
-                "Points per class": len(labels) // len(class_names),
+                "Points per class": len(labels) // len(class_names) if class_names else 0,
                 **{f"{name} time": f"{seconds:.1f} s" for name, seconds in timings.items()},
             },
+            output_kind="artifact",
+            artifacts=(
+                ResultArtifact(
+                    title=f"Feature Projection — {model_stem}",
+                    image=figure,
+                    kind="chart",
+                    subtitle=f"{method} · {len(labels)} stratified test samples",
+                ),
+            ),
+            highlights={
+                "Points": str(len(labels)),
+                "Method": method,
+            },
+            passport=passport,
+            passport_name=passport_file.name if passport_file is not None else None,
         )
+
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)
 
     def load_or_extract(self, weights_path: Path, mode: str):
         path = features_path(weights_path)
@@ -282,14 +376,3 @@ class FeatureProjectionTool(ForensicsTool):
         # Save them so the next projection does not need TensorFlow or the dataset.
         save_features(path, features, labels, class_names, weights_path.name)
         return features, labels, class_names, f"Extracted and saved {len(labels)} feature vectors."
-
-    def _show_window(self, parent: tk.Misc, figure: Image.Image, model_name: str) -> None:
-        # A dataset tool can run without a current image, so show the plot in its own window.
-        window = tk.Toplevel(parent)
-        window.title(f"Feature projection - {model_name}")
-        figure.thumbnail((int(window.winfo_screenwidth() * 0.9), int(window.winfo_screenheight() * 0.75)))
-        photo = ImageTk.PhotoImage(figure, master=window)
-        ttk.Label(window, image=photo).pack(padx=10, pady=10)
-        ttk.Button(window, text="Close", command=window.destroy).pack(pady=(0, 10))
-        window.bind("<Escape>", lambda event: window.destroy())
-        parent.wait_window(window)

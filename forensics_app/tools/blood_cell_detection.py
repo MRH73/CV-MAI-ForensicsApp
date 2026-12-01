@@ -6,12 +6,15 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import Any, Callable
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from forensics_app.core import ImageDocument
-from .base import ForensicsTool, ToolResult
+from forensics_app.core import DocumentSnapshot, ImageDocument, MODEL_CACHE
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+from forensics_app.ui.passport_viewer import show_passport_window
+from .base import ForensicsTool, LegendItem, ToolResult
 from .model_classification import MODEL_FOLDER
 
 DETECTOR_SUFFIX = ".pt"
@@ -185,117 +188,168 @@ def draw_comparison(
     return output
 
 
-class _BloodCellDialog(simpledialog.Dialog):
-    def __init__(self, parent: tk.Misc, models: list[Path], label_path: Path | None) -> None:
-        self.models = models
-        self.label_path = label_path
-        self.result: tuple[Path, float, float, Path | None] | None = None
-        super().__init__(parent, title="Blood cell detection (trained YOLO)")
+def _load_custom_yolo(weights_path: Path):
+    try:
+        from ultralytics import YOLO
+    except ImportError as error:
+        raise RuntimeError(
+            "Ultralytics is required. Install it with: pip install ultralytics"
+        ) from error
+    return YOLO(str(weights_path))
 
-    def body(self, master: tk.Misc) -> tk.Widget:
-        passport = load_detector_passport(self.models[0]) or {}
-        confidence = passport.get("recommended_confidence", DEFAULT_CONFIDENCE)
-        self.model_name = tk.StringVar(value=self.models[0].name)
-        self.confidence = tk.StringVar(value=str(confidence))
-        self.iou = tk.StringVar(value=str(DEFAULT_IOU))
-        self.labels = tk.StringVar(value=str(self.label_path) if self.label_path else "")
 
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        ttk.Label(frame, text="Detector from models/:").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        model = ttk.Combobox(
-            frame, textvariable=self.model_name, values=[path.name for path in self.models],
-            state="readonly", width=38,
-        )
-        model.grid(row=0, column=1, columnspan=2, sticky="we", pady=(0, 8))
-
-        ttk.Label(frame, text="Confidence threshold (0-1):").grid(row=1, column=0, sticky="w", padx=(0, 10))
-        ttk.Entry(frame, textvariable=self.confidence, width=10).grid(row=1, column=1, sticky="w", pady=(0, 8))
-
-        ttk.Label(frame, text="IoU to count a match (0-1):").grid(row=2, column=0, sticky="w", padx=(0, 10))
-        ttk.Entry(frame, textvariable=self.iou, width=10).grid(row=2, column=1, sticky="w", pady=(0, 8))
-
-        ttk.Label(frame, text="Ground-truth labels (.txt):").grid(row=3, column=0, sticky="w", padx=(0, 10))
-        ttk.Entry(frame, textvariable=self.labels, width=38).grid(row=3, column=1, sticky="we")
-        ttk.Button(frame, text="Browse...", command=self._browse).grid(row=3, column=2, padx=(6, 0))
-        ttk.Label(
-            frame, text="Leave empty to show predictions only.", foreground="gray",
-        ).grid(row=4, column=1, columnspan=2, sticky="w")
-        return model
-
-    def _browse(self) -> None:
-        initial = Path(self.labels.get()).parent if self.labels.get() else None
-        path = filedialog.askopenfilename(
-            parent=self, title="YOLO label file",
-            initialdir=str(initial) if initial and initial.is_dir() else None,
-            filetypes=[("YOLO labels", "*.txt"), ("All files", "*.*")],
-        )
-        if path:
-            self.labels.set(path)
-
-    def validate(self) -> bool:
-        try:
-            confidence, iou = float(self.confidence.get()), float(self.iou.get())
-            if not (0 <= confidence <= 1 and 0 < iou <= 1):
-                raise ValueError
-        except ValueError:
-            messagebox.showinfo(
-                "Invalid input", "Confidence must be in [0, 1] and IoU in (0, 1].", parent=self,
-            )
-            return False
-        labels = self.labels.get().strip()
-        if labels and not Path(labels).is_file():
-            messagebox.showinfo("Invalid input", f"Label file not found:\n{labels}", parent=self)
-            return False
-        return True
-
-    def apply(self) -> None:
-        labels = self.labels.get().strip()
-        self.result = (
-            next(path for path in self.models if path.name == self.model_name.get()),
-            float(self.confidence.get()),
-            float(self.iou.get()),
-            Path(labels) if labels else None,
-        )
+def _to_numpy(array_like: Any) -> np.ndarray:
+    if hasattr(array_like, "cpu"):
+        return array_like.cpu().numpy()
+    return np.asarray(array_like)
 
 
 class BloodCellDetectionTool(ForensicsTool):
     tool_id = "blood_cell_detection"
-    title = "Trained YOLO: ground truth vs prediction"
-    category = "Deep learning"
+    title = "Blood cell detection (YOLO vs GT)"
+    category = "Deep Learning & Vision-Language"
     description = (
         "Run the YOLO detector trained on blood cells (models/*.pt) and draw ground-truth "
         "boxes (green) next to predicted boxes (blue)."
     )
     requires_image = True
+    tool_kind = "overlay"
+    keywords = (
+        "blood cell",
+        "yolo",
+        "detection",
+        "ground truth",
+        "iou",
+        "precision",
+        "recall",
+        "rbc",
+        "wbc",
+        "deep learning",
+    )
+    is_heavy = True
+    supports_async = True
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
-        if document.current is None:
-            return ToolResult(message="Open an image before running detection.")
-
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> dict[str, Any] | None:
         models = available_detectors()
         if not models:
-            return ToolResult(message=(
+            raise RuntimeError(
                 f"No trained YOLO weights (*.pt) found in {MODEL_FOLDER}. "
                 "Train them with notebooks/train_yolo_blood_cells.ipynb."
-            ))
+            )
 
-        dialog = _BloodCellDialog(parent, models, default_label_path(document.path))
+        model_by_name = {path.name: path for path in models}
+        first_passport = load_detector_passport(models[0]) or {}
+        default_conf = float(first_passport.get("recommended_confidence", DEFAULT_CONFIDENCE))
+        initial_labels = default_label_path(document.path)
+
+        fields = [
+            FieldSpec(
+                "model_name",
+                "Detector from models/",
+                "choice",
+                default=models[0].name,
+                choices=tuple(path.name for path in models),
+                width=40,
+            ),
+            FieldSpec(
+                "confidence",
+                "Confidence threshold",
+                "float",
+                default=default_conf,
+                min_val=0.0,
+                max_val=1.0,
+                hint="Minimum box confidence in [0.0, 1.0].",
+            ),
+            FieldSpec(
+                "iou_threshold",
+                "IoU match threshold",
+                "float",
+                default=DEFAULT_IOU,
+                min_val=0.0,
+                max_val=1.0,
+                exclusive_min=True,
+                hint="Minimum IoU in (0.0, 1.0] to count a true positive.",
+            ),
+            FieldSpec(
+                "label_path",
+                "Ground-truth labels (.txt)",
+                "file",
+                default=str(initial_labels) if initial_labels else "",
+                required=False,
+                must_exist=True,
+                filetypes=[("YOLO labels", "*.txt"), ("All files", "*.*")],
+                hint="Leave empty to show predictions only.",
+            ),
+        ]
+
+        extra_buttons: list[tuple[str, Callable[[dict[str, Any]], None]]] = []
+        if any(load_detector_passport(path) is not None for path in models):
+            def _view_passport(raw_values: dict[str, Any]) -> None:
+                selected = str(raw_values.get("model_name", "")).strip()
+                weights_path = model_by_name.get(selected)
+                if weights_path is None:
+                    raise ValueError("Select a detector first.")
+                passport = load_detector_passport(weights_path)
+                if passport is None:
+                    raise ValueError(f"No model passport found for {weights_path.name}.")
+                show_passport_window(parent, detector_passport_path(weights_path).name, passport)
+
+            extra_buttons.append(("View Model Passport", _view_passport))
+
+        dialog = ToolFormDialog(
+            parent,
+            title=self.title,
+            fields=fields,
+            description=self.description,
+            submit_label="Detect",
+            extra_buttons=extra_buttons,
+        )
         if dialog.result is None:
             return None
-        weights_path, confidence, iou_threshold, label_path = dialog.result
 
-        try:
-            from ultralytics import YOLO
-        except ImportError as error:
-            raise RuntimeError("Ultralytics is required. Install it with: pip install ultralytics") from error
+        label_text = str(dialog.result["label_path"]).strip()
+        return {
+            "weights_path": model_by_name[dialog.result["model_name"]],
+            "confidence": float(dialog.result["confidence"]),
+            "iou_threshold": float(dialog.result["iou_threshold"]),
+            "label_path": Path(label_text) if label_text else None,
+        }
 
-        passport = load_detector_passport(weights_path) or {}
-        input_size = passport.get("input_size", [640, 640])
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        if document.current is None:
+            return ToolResult(
+                message="Open an image before running detection.",
+                output_kind="overlay",
+            )
+
+        weights_path = Path(params["weights_path"])
+        confidence = float(params["confidence"])
+        iou_threshold = float(params["iou_threshold"])
+        raw_label = params.get("label_path")
+        label_path = Path(raw_label) if raw_label else None
+
+        if progress:
+            progress("Loading detector passport…", 0.15)
+        passport = load_detector_passport(weights_path)
+        passport_data = passport or {}
+        passport_name = detector_passport_path(weights_path).name if passport is not None else None
+        input_size = passport_data.get("input_size", [640, 640])
+
+        if progress:
+            progress(f"Loading {weights_path.name}…", 0.35)
+        model = MODEL_CACHE.get_or_load(
+            ("yolo_custom", str(weights_path)),
+            lambda: _load_custom_yolo(weights_path),
+        )
+
+        if progress:
+            progress("Running blood cell detection…", 0.65)
         image = document.current.convert("RGB")
-
-        model = YOLO(str(weights_path))
         # A PIL image is read as RGB by Ultralytics, so colours are not swapped.
         results = model.predict(source=image, conf=confidence, imgsz=int(input_size[0]), verbose=False)
         class_names = {int(key): str(value) for key, value in model.names.items()}
@@ -304,19 +358,21 @@ class BloodCellDetectionTool(ForensicsTool):
         if results and results[0].boxes is not None:
             boxes = results[0].boxes
             for (x1, y1, x2, y2), class_id, score in zip(
-                boxes.xyxy.cpu().numpy(), boxes.cls.cpu().numpy(), boxes.conf.cpu().numpy(),
+                _to_numpy(boxes.xyxy), _to_numpy(boxes.cls), _to_numpy(boxes.conf),
             ):
                 predictions.append(Box(int(class_id), float(x1), float(y1), float(x2), float(y2), float(score)))
 
+        if progress:
+            progress("Rendering comparison overlay…", 0.85)
         ground_truth = read_yolo_labels(label_path, *image.size) if label_path else []
         output = draw_comparison(image, ground_truth, predictions, class_names)
 
-        details: dict[str, object] = {
+        details: dict[str, Any] = {
             "Detector": weights_path.name,
             "Confidence threshold": confidence,
             "Predicted boxes": len(predictions),
         }
-        metrics = passport.get("test_metrics")
+        metrics = passport_data.get("test_metrics")
         if isinstance(metrics, dict) and "mAP50" in metrics:
             details["Detector test mAP@0.5"] = f"{float(metrics['mAP50']):.3f}"
         if isinstance(metrics, dict) and "mAP50-95" in metrics:
@@ -324,10 +380,17 @@ class BloodCellDetectionTool(ForensicsTool):
 
         if label_path is None:
             details.update(self._per_class_counts(class_names, None, predictions))
+            if progress:
+                progress("Detection complete.", 1.0)
             return ToolResult(
                 image=output,
                 message=f"Predicted {len(predictions)} cell(s) (blue). No ground-truth labels selected.",
                 details=details,
+                output_kind="overlay",
+                highlights={"Predicted": str(len(predictions))},
+                legend=(LegendItem("Prediction", "#143CDC"),),
+                passport=passport,
+                passport_name=passport_name,
             )
 
         matches = match_detections(ground_truth, predictions, iou_threshold)
@@ -349,6 +412,9 @@ class BloodCellDetectionTool(ForensicsTool):
         if matches:
             details["Mean IoU of matches"] = f"{sum(iou for *_, iou in matches) / len(matches):.3f}"
         details.update(self._per_class_counts(class_names, ground_truth, predictions))
+
+        if progress:
+            progress("Detection complete.", 1.0)
         return ToolResult(
             image=output,
             message=(
@@ -356,7 +422,26 @@ class BloodCellDetectionTool(ForensicsTool):
                 f"Precision {precision:.2f}, recall {recall:.2f} at IoU {iou_threshold:g}."
             ),
             details=details,
+            output_kind="overlay",
+            highlights={
+                "Predicted": str(len(predictions)),
+                "Ground Truth": str(len(ground_truth)),
+                "Precision": f"{precision:.1%}",
+                "Recall": f"{recall:.1%}",
+            },
+            legend=(
+                LegendItem("Ground truth", "#00AA00"),
+                LegendItem("Prediction", "#143CDC"),
+            ),
+            passport=passport,
+            passport_name=passport_name,
         )
+
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)
 
     @staticmethod
     def _per_class_counts(

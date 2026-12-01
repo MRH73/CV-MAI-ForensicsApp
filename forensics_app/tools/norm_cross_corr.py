@@ -6,75 +6,17 @@ and a selected template image.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Callable
 import tkinter as tk
-from tkinter import filedialog, simpledialog, ttk, messagebox
 
 from PIL import Image
 from skimage.feature import match_template
 import numpy as np
 
-from forensics_app.core import ImageDocument
-from forensics_app.ui.main_window import OPEN_TYPES
-from .base import ForensicsTool, ToolResult
-
-
-class _NormCrossCorrelationDialog(simpledialog.Dialog):
-    """Modal dialog window to request parameters for normalized cross-correlation"""
-
-    def __init__(self, parent: tk.Misc) -> None:
-        self.template: tk.StringVar
-        self.result: str | None = None
-
-        super().__init__(parent, title="Normalized cross-correlation")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-
-        root = master.winfo_toplevel()
-        root.resizable(True, True)
-
-        master.pack(fill="both", expand=True)
-
-        self.template = tk.StringVar(value="")
-
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        frame.columnconfigure(1, weight=1)
-
-        # Template Image
-        ttk.Label(frame, text="Template image:").grid(
-            row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.template, state="readonly", width=40).grid(
-            row=0, column=1, sticky="ew", pady=(0, 10)
-        )
-        ttk.Button(frame, text="Open image", command=self._choose_template).grid(
-            row=0, column=2, padx=(10, 0), pady=(0, 10)
-        )
-
-        return frame
-
-    def _choose_template(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Select template image", filetypes=OPEN_TYPES, parent=self
-        )
-        if path:
-            self.template.set(path)
-
-    def validate(self) -> bool:
-
-        if not self.template.get():
-            messagebox.showinfo(
-                "Missing template",
-                "Select a template image.",
-                parent=self
-            )
-            return False
-
-        return True
-
-    def apply(self) -> None:
-        self.result = self.template.get()
+from forensics_app.core import DocumentSnapshot, ImageDocument
+from forensics_app.core.formats import OPEN_TYPES
+from forensics_app.tools.base import ForensicsTool, ResultArtifact, ToolResult
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
 
 
 class NormCrossCorrelationTool(ForensicsTool):
@@ -84,35 +26,78 @@ class NormCrossCorrelationTool(ForensicsTool):
     """
 
     tool_id = "normalized_cross_correlation"
-    title = "Normalized Cross-Correlation"
-    category = "Template matching"
+    title = "Normalized cross-correlation"
+    category = "Features & Matching"
     description = ("Compute normalized cross-correlation between the current "
                    "working image and a selected template image.")
+    keywords = (
+        "ncc",
+        "normalized cross-correlation",
+        "cross-correlation",
+        "template matching",
+        "match template",
+        "similarity map",
+    )
+    tool_kind = "artifact"
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
-
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> Any:
+        """Open the template-picker dialog on the UI thread; ``None`` on cancel."""
         assert document.current is not None
 
-        dialog = _NormCrossCorrelationDialog(parent)
+        fields: list[FieldSpec] = [
+            FieldSpec(
+                name="template_path",
+                label="Template image",
+                kind="file",
+                required=True,
+                must_exist=True,
+                filetypes=OPEN_TYPES,
+                hint="Select a template image to correlate against.",
+            ),
+        ]
+
+        dialog = ToolFormDialog(
+            parent,
+            title="Normalized cross-correlation",
+            fields=fields,
+        )
 
         if dialog.result is None:
             return None
 
-        template_path = dialog.result
+        return {"template_path": str(dialog.result["template_path"])}
+
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        """Worker-thread entry point; performs no UI interaction."""
+        current = document.current
+        if current is None:
+            raise ValueError("No image loaded.")
+
+        template_path = str(params["template_path"])
+
+        if progress:
+            progress("Loading template…", None)
 
         try:
             with Image.open(template_path) as template_image:
                 template = template_image.convert("L")
         except Exception as e:
-            messagebox.showerror(
-                "Image Error",
-                f"Failed to load image: {e}",
-                parent=parent,
+            return ToolResult(
+                message=f"Failed to load image: {e}",
+                output_kind="analysis",
+                details={"Operation": "Normalized Cross-Correlation", "Template": Path(template_path).name},
             )
-            return None
 
-        source_array = np.asarray(document.current.convert("L"))
+        source_array = np.asarray(current.convert("L"))
         template_array = np.asarray(template)
+
+        if progress:
+            progress("Computing normalized cross-correlation…", None)
 
         # match_template returns a matrix with values in [-1,1]
         correlation = match_template(source_array, template_array, pad_input=True)
@@ -122,13 +107,34 @@ class NormCrossCorrelationTool(ForensicsTool):
 
         output = Image.fromarray(normalized, mode="L")
 
+        source_name = Path(document.path).name if document.path else "None"
+
+        if progress:
+            progress("Normalized cross-correlation complete.", 1.0)
+
         return ToolResult(
             image=output,
             message="Applied normalized cross-correlation",
+            output_kind="artifact",
+            artifacts=(
+                ResultArtifact(
+                    title="Normalized Cross-Correlation Map",
+                    image=output,
+                    kind="figure",
+                    subtitle=f"Template: {Path(template_path).name}",
+                    promotable=True,
+                ),
+            ),
             details={
-                "Operation": "Normalized Cross-Correlation ",
-                "Source": Path(document.path).name if document.path else "None",
+                "Operation": "Normalized Cross-Correlation",
+                "Source": source_name,
                 "Template": Path(template_path).name,
-                "Output mode": output.mode
-            }
+                "Output mode": output.mode,
+            },
         )
+
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)

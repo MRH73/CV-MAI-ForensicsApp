@@ -12,15 +12,16 @@ from PIL import Image
 from skimage.feature import canny
 
 from forensics_app.core import ImageDocument
-from forensics_app.tools.base import ForensicsTool, ToolResult
+from forensics_app.tools.base import ForensicsTool, LegendItem, ToolResult
 
 from .canny_ui import CannyDialog
 
 
 class CannyEdgeVisualizationTool(ForensicsTool):
     tool_id = "canny_edge_visualization"
-    title = "Canny edge visualization"
-    category = "Edges"
+    title = "Canny edge overlay"
+    category = "Filtering & Edges"
+    tool_kind = "overlay"
     description = ("Find image edges with configurable thresholds and smoothing, and"
                    " overlay them in red on the original image.")
 
@@ -28,7 +29,7 @@ class CannyEdgeVisualizationTool(ForensicsTool):
         # MainWindow checks that an image is loaded before running this tool.
         assert document.current is not None
 
-        dialog = CannyDialog(parent)
+        dialog = CannyDialog(parent, title="Canny edge visualization")
 
         if dialog.result is None:
             return None
@@ -56,6 +57,8 @@ class CannyEdgeVisualizationTool(ForensicsTool):
         return ToolResult(
             image=output,
             message="Detected edges successfully.",
+            output_kind="overlay",
+            legend=(LegendItem("Detected edges", "#EF4444"),),
             details={
                 "Operation": "Canny edge visualization",
                 "Low threshold": low_threshold,

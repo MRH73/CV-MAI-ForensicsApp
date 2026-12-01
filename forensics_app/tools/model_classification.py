@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from typing import Any, Callable
 
 import numpy as np
-from PIL import Image
 
-from forensics_app.core import ImageDocument
+from forensics_app.core import DocumentSnapshot, ImageDocument, MODEL_CACHE
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+from forensics_app.ui.passport_viewer import show_passport_window
 from .base import ForensicsTool, ToolResult
 
 MODEL_FOLDER = Path(__file__).resolve().parents[2] / "models"
@@ -156,63 +157,98 @@ def build_cnn(weights_path: Path, num_classes: int, architecture: str = "small_c
     return model
 
 
-class _ModelDialog(simpledialog.Dialog):
-    def __init__(self, parent: tk.Misc, models: list[Path]) -> None:
-        self.models = models
-        self.result: Path | None = None
-        super().__init__(parent, title="Load trained CNN")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        self.model_name = tk.StringVar(value=self.models[0].name)
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        ttk.Label(frame, text="Weights from models/:").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        model = ttk.Combobox(
-            frame,
-            textvariable=self.model_name,
-            values=[path.name for path in self.models],
-            state="readonly",
-            width=35,
-        )
-        model.grid(row=0, column=1, pady=(0, 10))
-        return model
-
-    def apply(self) -> None:
-        self.result = next(path for path in self.models if path.name == self.model_name.get())
-
-
 class ModelClassificationTool(ForensicsTool):
     tool_id = "model_classification"
-    title = "Load trained CNN and classify"
-    category = "Deep learning"
-    description = "Load CNN weights from models/, display their model passport and classify the current image."
+    title = "CNN image classification"
+    category = "Deep Learning & Vision-Language"
+    description = (
+        "Load trained CNN weights from models/, classify the current image, "
+        "and inspect class probabilities alongside the model passport."
+    )
     requires_image = True
+    tool_kind = "analysis"
+    keywords = (
+        "cnn",
+        "deep learning",
+        "classification",
+        "cifar-10",
+        "keras",
+        "tensorflow",
+        "vgg",
+        "inception",
+        "passport",
+    )
+    is_heavy = True
+    supports_async = True
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
-        if document.current is None:
-            return ToolResult(message="Open an image before running classification.")
-
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> dict[str, Any] | None:
         models = available_weights()
         if not models:
-            return ToolResult(
-                message=f"No trained CNN weights found in {MODEL_FOLDER}."
-            )
+            raise RuntimeError(f"No trained CNN weights found in {MODEL_FOLDER}.")
 
-        dialog = _ModelDialog(parent, models)
+        model_by_name = {path.name: path for path in models}
+
+        def _view_passport(raw_values: dict[str, Any]) -> None:
+            selected = str(raw_values.get("model_name", "")).strip()
+            weights_path = model_by_name.get(selected)
+            if weights_path is None:
+                raise ValueError("Select a CNN weights file first.")
+            passport_file, passport = load_passport(weights_path)
+            show_passport_window(parent, passport_file.name, passport)
+
+        fields = [
+            FieldSpec(
+                "model_name",
+                "Weights from models/",
+                "choice",
+                default=models[0].name,
+                choices=tuple(path.name for path in models),
+                width=40,
+                hint="Models marked as application default are listed first.",
+            ),
+        ]
+
+        dialog = ToolFormDialog(
+            parent,
+            title=self.title,
+            fields=fields,
+            description=self.description,
+            submit_label="Classify",
+            extra_buttons=[("View Model Passport", _view_passport)],
+        )
         if dialog.result is None:
             return None
+        return {"weights_path": model_by_name[dialog.result["model_name"]]}
 
-        weights_path = dialog.result
-        if not passport_path(weights_path).is_file():
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        if document.current is None:
             return ToolResult(
-                message=f"No model passport found for {weights_path.name}."
+                message="Open an image before running classification.",
+                output_kind="analysis",
             )
+
+        weights_path = params if isinstance(params, Path) else Path(params["weights_path"])
+
+        if progress:
+            progress("Loading passport…", 0.15)
         passport_file, passport = load_passport(weights_path)
-        self._display_passport(parent, passport_file, passport)
+        class_names = passport["class_names"]
+        architecture = passport["architecture"]
 
-        model = build_cnn(weights_path, len(passport["class_names"]), passport["architecture"])
+        if progress:
+            progress("Loading CNN weights…", 0.45)
+        model = MODEL_CACHE.get_or_load(
+            ("cnn", str(weights_path), architecture),
+            lambda: build_cnn(weights_path, len(class_names), architecture),
+        )
 
+        if progress:
+            progress("Running inference…", 0.75)
         # Apply the same RGB resize and preprocessing used during training.
         input_size = passport["input_size"]
         image = document.current.convert("RGB").resize((input_size[1], input_size[0]))
@@ -223,46 +259,49 @@ class ModelClassificationTool(ForensicsTool):
             values = preprocess_input(values)
         else:
             values /= 255.0
-        scores = np.asarray(model.predict(np.expand_dims(values, axis=0), verbose=0))[0]
-        if scores.ndim != 1 or len(scores) != len(passport["class_names"]):
+
+        raw_scores = np.asarray(model.predict(np.expand_dims(values, axis=0), verbose=0))[0]
+        if raw_scores.ndim != 1 or len(raw_scores) != len(class_names):
             raise ValueError("The model output size must match class_names in the model passport.")
-        if not np.isfinite(scores).all():
+        if not np.isfinite(raw_scores).all():
             raise ValueError("The model returned a non-finite classification score.")
 
-        order = np.argsort(scores)[::-1]
-        class_names = passport["class_names"]
-        details = {
+        order = np.argsort(raw_scores)[::-1]
+        top_index = int(order[0])
+        top_class = str(class_names[top_index])
+        top_score = float(raw_scores[top_index])
+
+        scores = {str(class_names[int(idx)]): float(raw_scores[idx]) for idx in order}
+        highlights = {
+            "Predicted": top_class,
+            "Confidence": f"{top_score:.1%}",
+        }
+        details: dict[str, Any] = {
             "Weights": weights_path.name,
             "Model passport": passport_file.name,
-            "Predicted class": str(class_names[int(order[0])]),
-            "Top probability": f"{float(scores[order[0]]):.4f}",
+            "Architecture": str(architecture),
+            "Predicted class": top_class,
+            "Top probability": f"{top_score:.4f}",
         }
         details.update({
-            f"p({class_names[int(index)]})": f"{float(scores[index]):.4f}"
+            f"p({class_names[int(index)]})": f"{float(raw_scores[index]):.4f}"
             for index in order
         })
+
+        if progress:
+            progress("Classification complete.", 1.0)
         return ToolResult(
-            message=f"Predicted {class_names[int(order[0])]}.",
+            message=f"Predicted {top_class} ({top_score:.1%}).",
             details=details,
+            output_kind="analysis",
+            scores=scores,
+            highlights=highlights,
+            passport=passport,
+            passport_name=passport_file.name,
         )
 
-    def _display_passport(self, parent: tk.Misc, path: Path, passport: dict) -> None:
-        window = tk.Toplevel(parent)
-        window.title("Model passport")
-        frame = ttk.Frame(window, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        text = tk.Text(frame, width=80, height=28, wrap="word")
-        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
-        text.configure(yscrollcommand=scrollbar.set)
-        text.insert("1.0", f"{path.name}\n\n{json.dumps(passport, indent=2, ensure_ascii=False)}")
-        text.configure(state="disabled")
-        text.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-
-        ttk.Button(window, text="Close", command=window.destroy).pack(pady=(0, 10))
-        window.transient(parent)
-        window.grab_set()
-        parent.wait_window(window)
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)

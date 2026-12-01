@@ -7,114 +7,22 @@ from __future__ import annotations
 
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, simpledialog, ttk, messagebox
+
+from forensics_app.core.formats import OPEN_TYPES
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+
+
 
 from PIL import Image, ImageChops
 
 from forensics_app.core import ImageDocument
-from forensics_app.ui.main_window import OPEN_TYPES
 from .base import ForensicsTool, ToolResult
 
 
-class _MaskingDialog(simpledialog.Dialog):
-    """Modal dialog window to request parameters for the masking tool"""
-
+class _MaskingDialog:
     def __init__(self, parent: tk.Misc) -> None:
-        self.threshold: tk.StringVar
-        self.target: tk.StringVar
-        self.texture: tk.StringVar
-        self.result: tuple[int, str, str | None] | None = None
-
-        super().__init__(parent, title="Masking")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-
-        root = master.winfo_toplevel()
-        root.resizable(True, True)
-
-        master.pack(fill="both", expand=True)
-
-        self.threshold = tk.StringVar(value="0")
-        self.target = tk.StringVar(value="")
-        self.texture = tk.StringVar(value="")
-
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        frame.columnconfigure(1, weight=1)
-
-        # Row 0: Threshold
-        ttk.Label(frame, text="Threshold:").grid(
-            row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Spinbox(frame, from_=0, to=255, textvariable=self.threshold, width=8).grid(
-            row=0, column=1, sticky="w", pady=(0, 10)
-        )
-
-        # Row 1: Target Image
-        ttk.Label(frame, text="Target image:").grid(
-            row=1, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.target, state="readonly", width=40).grid(
-            row=1, column=1, sticky="ew", pady=(0, 10)
-        )
-        ttk.Button(frame, text="Open image", command=self._choose_target).grid(
-            row=1, column=2, padx=(10, 0), pady=(0, 10)
-        )
-
-        # Row 2: Texture Image (Optional)
-        ttk.Label(frame, text="Texture (optional):").grid(
-            row=2, column=0, sticky="w", padx=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.texture, state="readonly", width=40).grid(
-            row=2, column=1, sticky="ew"
-        )
-        ttk.Button(frame, text="Open image", command=self._choose_texture).grid(
-            row=2, column=2, padx=(10, 0)
-        )
-
-        return frame
-
-    def _choose_target(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Select target image", filetypes=OPEN_TYPES, parent=self
-        )
-        if path:
-            self.target.set(path)
-
-    def _choose_texture(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Select texture image", filetypes=OPEN_TYPES, parent=self
-        )
-        if path:
-            self.texture.set(path)
-
-    def validate(self) -> bool:
-        try:
-            threshold = int(self.threshold.get())
-            if not 0 <= threshold <= 255:
-                raise ValueError
-        except ValueError:
-            messagebox.showinfo(
-                "Invalid input",
-                "Threshold must be an integer between 0 and 255.",
-                parent=self
-            )
-            return False
-
-        if not self.target.get():
-            messagebox.showinfo(
-                "Missing target",
-                "Select a target image.",
-                parent=self
-            )
-            return False
-
-        return True
-
-    def apply(self) -> None:
-        self.result = (int(self.threshold.get()), self.target.get(), self.texture.get() or None)
-
+        dialog = ToolFormDialog(parent, "Threshold masking", [FieldSpec("threshold", "Threshold", "int", default="0", min_val=0, max_val=255), FieldSpec("target", "Target image", "file", required=True, must_exist=True, filetypes=OPEN_TYPES), FieldSpec("texture", "Texture image (optional)", "file", default="", required=False, must_exist=True, filetypes=OPEN_TYPES)])
+        self.result = (dialog.result["threshold"], dialog.result["target"], dialog.result["texture"] or None) if dialog.result else None
 
 class MaskingTool(ForensicsTool):
     """
@@ -123,8 +31,9 @@ class MaskingTool(ForensicsTool):
     """
 
     tool_id = "masking"
-    title = "Masking"
-    category = "Image processing"
+    title = "Threshold masking"
+    category = "Inspection & Color"
+    tool_kind = "transform"
     description = ("Create a mask from the working image "
                    "and apply it to a target image with an optional texture.")
 
@@ -151,21 +60,11 @@ class MaskingTool(ForensicsTool):
             else:
                 foreground = source.convert("RGBA")
         except Exception as e:
-            messagebox.showerror(
-                "Image Error",
-                f"Failed to load image: {e}",
-                parent=parent,
-            )
-            return None
+            raise ValueError(f"Failed to load masking image: {e}") from e
 
         # Verify all images match dimensions
         if target.size != source.size or foreground.size != source.size:
-            messagebox.showerror(
-                "Size error",
-                f"All images must have the same size {source.size}.",
-                parent=parent
-            )
-            return None
+            raise ValueError(f"All images must have the same size {source.size}.")
 
         # Construct binary mask based on threshold
         # Pixels > threshold become 255 (white/foreground), others become 0 (black/target)

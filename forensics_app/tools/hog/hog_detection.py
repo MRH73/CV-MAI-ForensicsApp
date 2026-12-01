@@ -3,246 +3,176 @@
 from __future__ import annotations  # noqa: I001
 
 from pathlib import Path
+from typing import Any, Callable
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 from PIL import Image, ImageDraw
 from skimage import feature
 
-from forensics_app.core import ImageDocument
-from forensics_app.tools.base import ForensicsTool, ToolResult
-from forensics_app.ui.main_window import OPEN_TYPES
+from forensics_app.core import DocumentSnapshot, ImageDocument
+from forensics_app.core.formats import OPEN_TYPES
+from forensics_app.tools.base import ForensicsTool, LegendItem, ResultArtifact, ToolResult
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
 
 ORIENTATIONS = (2, 4, 6, 8, 9, 12, 16)
 METHODS = ("Euclidean distance", "Dot product")
 
 
-class _HOGDetectionDialog(simpledialog.Dialog):
-    """Request HOG settings, a target image, and a search method."""
-
-    def __init__(self, parent: tk.Misc, image_size: tuple[int, int]) -> None:
-        self.orientations: tk.StringVar
-        self.cell_rows: tk.StringVar
-        self.cell_columns: tk.StringVar
-        self.block_rows: tk.StringVar
-        self.block_columns: tk.StringVar
-        self.target: tk.StringVar
-        self.step_size: tk.StringVar
-        self.method: tk.StringVar
-        self.image_size = image_size
-        self.result: tuple[int, tuple[int, int], tuple[int, int], str, int, str] | None = None
-
-        super().__init__(parent, title="HOG detection")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        self.orientations = tk.StringVar(value="16")
-        self.cell_rows = tk.StringVar(value="8")
-        self.cell_columns = tk.StringVar(value="8")
-        self.block_rows = tk.StringVar(value="2")
-        self.block_columns = tk.StringVar(value="2")
-        self.target = tk.StringVar(value="")
-        self.step_size = tk.StringVar(value="32")
-        self.method = tk.StringVar(value="Euclidean distance")
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        # Orientations controls how many direction bins describe each cell.
-        ttk.Label(frame, text="Orientations:").grid(
-            row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Combobox(
-            frame,
-            textvariable=self.orientations,
-            values=ORIENTATIONS,
-            state="readonly",
-            width=10,
-        ).grid(row=0, column=1, sticky="w", pady=(0, 10))
-
-        # Smaller cells keep finer details; larger cells summarize more pixels.
-        ttk.Label(frame, text="Pixels per cell (rows):").grid(
-            row=1, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.cell_rows, width=10).grid(
-            row=1, column=1, sticky="w", pady=(0, 10)
-        )
-
-        ttk.Label(frame, text="Pixels per cell (columns):").grid(
-            row=2, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.cell_columns, width=10).grid(
-            row=2, column=1, sticky="w", pady=(0, 10)
-        )
-
-        # Blocks group nearby cells to normalize local contrast and lighting changes.
-        ttk.Label(frame, text="Cells per block (rows):").grid(
-            row=3, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.block_rows, width=10).grid(
-            row=3, column=1, sticky="w", pady=(0, 10)
-        )
-
-        ttk.Label(frame, text="Cells per block (columns):").grid(
-            row=4, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.block_columns, width=10).grid(
-            row=4, column=1, sticky="w", pady=(0, 10)
-        )
-
-        # Use the current image as the reference, then select a target like in masking.
-        ttk.Label(frame, text="Use the current image as the reference.").grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(0, 10)
-        )
-        ttk.Label(frame, text="Target image:").grid(
-            row=6, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.target, state="readonly", width=40).grid(
-            row=6, column=1, sticky="w", pady=(0, 10)
-        )
-        ttk.Button(frame, text="Open image", command=self._choose_target).grid(
-            row=6, column=2, padx=(10, 0), pady=(0, 10)
-        )
-
-        # A smaller step checks more positions, but takes longer to search the target.
-        ttk.Label(frame, text="Search step (pixels):").grid(
-            row=7, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.step_size, width=10).grid(
-            row=7, column=1, sticky="w", pady=(0, 10)
-        )
-
-        # Euclidean distance selects the minimum score; dot product selects the maximum.
-        ttk.Label(frame, text="Comparison method:").grid(
-            row=8, column=0, sticky="w", padx=(0, 10)
-        )
-        ttk.Combobox(
-            frame,
-            textvariable=self.method,
-            values=METHODS,
-            state="readonly",
-            width=22,
-        ).grid(row=8, column=1, sticky="w")
-
-        return frame
-
-    def _choose_target(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Select target image", filetypes=OPEN_TYPES, parent=self
-        )
-        if path:
-            self.target.set(path)
-
-    def validate(self) -> bool:
-        try:
-            orientations = int(self.orientations.get())
-            pixels_per_cell = (int(self.cell_rows.get()), int(self.cell_columns.get()))
-            cells_per_block = (int(self.block_rows.get()), int(self.block_columns.get()))
-
-            if orientations not in ORIENTATIONS:
-                raise ValueError
-            if any(value <= 0 for value in pixels_per_cell + cells_per_block):
-                raise ValueError
-        except ValueError:
-            messagebox.showinfo(
-                "Invalid input",
-                "Select a listed orientation value.\n"
-                "Cell and block dimensions must be positive integers.",
-                parent=self,
-            )
-            return False
-
-        # PIL reports (width, height), while HOG parameters use (rows, columns).
-        min_height = pixels_per_cell[0] * cells_per_block[0]
-        min_width = pixels_per_cell[1] * cells_per_block[1]
-        if self.image_size[0] < min_width or self.image_size[1] < min_height:
-            messagebox.showinfo(
-                "Invalid input",
-                f"The reference image must be at least {min_width} x {min_height} "
-                "pixels to contain one HOG block with these settings.",
-                parent=self,
-            )
-            return False
-
-        try:
-            step_size = int(self.step_size.get())
-            if step_size <= 0:
-                raise ValueError
-        except ValueError:
-            messagebox.showinfo(
-                "Invalid input",
-                "Search step must be a positive integer.",
-                parent=self,
-            )
-            return False
-
-        if self.method.get() not in METHODS:
-            messagebox.showinfo(
-                "Invalid input",
-                "Select Euclidean distance or Dot product.",
-                parent=self,
-            )
-            return False
-
-        if not self.target.get():
-            messagebox.showinfo(
-                "Missing target",
-                "Select a target image.",
-                parent=self,
-            )
-            return False
-
-        # Read the image before closing the dialog, so invalid files can be replaced.
-        try:
-            with Image.open(self.target.get()) as target:
-                target.load()
-                target_size = target.size
-        except (OSError, ValueError, Image.DecompressionBombError):
-            messagebox.showinfo(
-                "Image Error",
-                "The target file could not be read as an image.",
-                parent=self,
-            )
-            return False
-
-        # The reference sets the window size and must fit inside the target.
-        if self.image_size[0] > target_size[0] or self.image_size[1] > target_size[1]:
-            messagebox.showinfo(
-                "Size error",
-                "The target image must be at least as wide and tall as the reference.",
-                parent=self,
-            )
-            return False
-
-        return True
-
-    def apply(self) -> None:
-        self.result = (
-            int(self.orientations.get()),
-            (int(self.cell_rows.get()), int(self.cell_columns.get())),
-            (int(self.block_rows.get()), int(self.block_columns.get())),
-            self.target.get(),
-            int(self.step_size.get()),
-            self.method.get(),
-        )
-
 
 class HOGDetectionTool(ForensicsTool):
     tool_id = "hog_detection"
-    title = "HOG detection"
-    category = "HOG"
+    title = "HOG sliding-window search"
+    category = "Features & Matching"
     description = "Use the current image and find it in a target image."
+    keywords = (
+        "hog",
+        "histogram of oriented gradients",
+        "sliding window",
+        "object detection",
+        "template search",
+        "reference matching",
+    )
+    tool_kind = "artifact"
+    supports_async = True
+    is_heavy = True
 
-    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+    def collect_params(self, parent: tk.Misc, document: ImageDocument) -> Any:
+        """Open the HOG sliding-window dialog on the UI thread; ``None`` on cancel."""
         # MainWindow checks that an image is loaded before running this tool.
         assert document.current is not None
         reference = document.current
 
-        dialog = _HOGDetectionDialog(parent, reference.size)
+        # PIL reports (width, height); HOG parameters use (rows, columns).
+        ref_width, ref_height = reference.size
+
+        fields: list[FieldSpec] = [
+            FieldSpec(
+                name="orientations",
+                label="Orientations",
+                kind="choice",
+                default="16",
+                choices=tuple(str(value) for value in ORIENTATIONS),
+                hint="Number of direction bins describing each cell.",
+            ),
+            FieldSpec(
+                name="cell_rows",
+                label="Pixels per cell (rows)",
+                kind="int",
+                default=8,
+                min_val=1,
+            ),
+            FieldSpec(
+                name="cell_columns",
+                label="Pixels per cell (columns)",
+                kind="int",
+                default=8,
+                min_val=1,
+            ),
+            FieldSpec(
+                name="block_rows",
+                label="Cells per block (rows)",
+                kind="int",
+                default=2,
+                min_val=1,
+            ),
+            FieldSpec(
+                name="block_columns",
+                label="Cells per block (columns)",
+                kind="int",
+                default=2,
+                min_val=1,
+            ),
+            FieldSpec(
+                name="target_path",
+                label="Target image",
+                kind="file",
+                required=True,
+                must_exist=True,
+                filetypes=OPEN_TYPES,
+                hint="The current image is the reference; pick a target to search.",
+            ),
+            FieldSpec(
+                name="step_size",
+                label="Search step (pixels)",
+                kind="int",
+                default=32,
+                min_val=1,
+                hint="A smaller step checks more positions but takes longer.",
+            ),
+            FieldSpec(
+                name="method",
+                label="Comparison method",
+                kind="choice",
+                default=METHODS[0],
+                choices=METHODS,
+                hint="Euclidean distance selects the minimum score; dot product selects the maximum.",
+            ),
+        ]
+
+        def validate(values: dict[str, Any]) -> str | None:
+            # The reference HOG block must fit inside the reference image.
+            min_height = int(values["cell_rows"]) * int(values["block_rows"])
+            min_width = int(values["cell_columns"]) * int(values["block_columns"])
+            if ref_width < min_width or ref_height < min_height:
+                return (
+                    f"The reference image must be at least {min_width} x {min_height} "
+                    "pixels to contain one HOG block with these settings."
+                )
+
+            # Read the target before closing the dialog so invalid files can be replaced.
+            target_path = str(values["target_path"])
+            try:
+                with Image.open(target_path) as target:
+                    target.load()
+                    target_size = target.size
+            except (OSError, ValueError, Image.DecompressionBombError):
+                return "The target file could not be read as an image."
+
+            # The reference sets the window size and must fit inside the target.
+            if ref_width > target_size[0] or ref_height > target_size[1]:
+                return "The target image must be at least as wide and tall as the reference."
+
+            return None
+
+        dialog = ToolFormDialog(
+            parent,
+            title="HOG sliding-window search",
+            fields=fields,
+            validator=validate,
+        )
 
         if dialog.result is None:
             return None
 
-        orientations, pixels_per_cell, cells_per_block, target_path, step_size, method = dialog.result
+        values = dialog.result
+        return {
+            "orientations": int(values["orientations"]),
+            "pixels_per_cell": (int(values["cell_rows"]), int(values["cell_columns"])),
+            "cells_per_block": (int(values["block_rows"]), int(values["block_columns"])),
+            "target_path": str(values["target_path"]),
+            "step_size": int(values["step_size"]),
+            "method": str(values["method"]),
+        }
+
+    def execute(
+        self,
+        document: DocumentSnapshot | ImageDocument,
+        params: Any,
+        progress: Callable[[str, float | None], None] | None = None,
+    ) -> ToolResult | None:
+        """Worker-thread entry point; performs no UI interaction."""
+        reference = document.current
+        if reference is None:
+            raise ValueError("No image loaded.")
+
+        orientations = int(params["orientations"])
+        pixels_per_cell = tuple(params["pixels_per_cell"])
+        cells_per_block = tuple(params["cells_per_block"])
+        target_path = str(params["target_path"])
+        step_size = int(params["step_size"])
+        method = str(params["method"])
+
         with Image.open(target_path) as target_image:
             target = target_image.convert("RGB")
 
@@ -253,7 +183,7 @@ class HOGDetectionTool(ForensicsTool):
         # Convert both images the same way so their HOG descriptors can be compared.
         template = np.asarray(reference.convert("RGB"))
         img = np.asarray(target.convert("RGB"))
-        size_window_x, size_window_y = template.shape[:2]
+        window_height, window_width = template.shape[:2]
 
         # Use identical settings for the reference and every target window.
         # L2-Hys normalizes local contrast and limits dominant histogram values.
@@ -277,8 +207,8 @@ class HOGDetectionTool(ForensicsTool):
 
         # Include the last valid position even when the step does not land on the border.
         # Equal-sized reference and target images still produce one search window.
-        last_row = img.shape[0] - size_window_x
-        last_column = img.shape[1] - size_window_y
+        last_row = img.shape[0] - window_height
+        last_column = img.shape[1] - window_width
         rows = list(range(0, last_row + 1, step_size))
         columns = list(range(0, last_column + 1, step_size))
         if rows[-1] != last_row:
@@ -286,13 +216,14 @@ class HOGDetectionTool(ForensicsTool):
         if columns[-1] != last_column:
             columns.append(last_column)
 
+        total_rows = len(rows)
         best_position = (0, 0)
         best_score = float("inf") if method == "Euclidean distance" else float("-inf")
 
         # Follow the slide's sliding-window comparison, keeping only the chosen method's best match.
-        for i in rows:
+        for i_idx, i in enumerate(rows):
             for j in columns:
-                window_slice = img[i:i + size_window_x, j:j + size_window_y]
+                window_slice = img[i:i + window_height, j:j + window_width]
                 img_fd = feature.hog(window_slice, **hog_options)
 
                 if method == "Euclidean distance":
@@ -306,6 +237,12 @@ class HOGDetectionTool(ForensicsTool):
                     best_score = score
                     best_position = (j, i)
 
+            if progress:
+                progress(
+                    f"HOG sliding-window search: row {i_idx + 1}/{total_rows}",
+                    i_idx / total_rows,
+                )
+
         x, y = best_position
         score = best_score
 
@@ -317,14 +254,33 @@ class HOGDetectionTool(ForensicsTool):
             outline="red", width=2,
         )
 
+        if progress:
+            progress("HOG sliding-window search complete.", 1.0)
+
         return ToolResult(
             image=output,
-            message="Completed HOG detection successfully.",
+            message="Completed HOG sliding-window search successfully.",
+            output_kind="artifact",
+            artifacts=(
+                ResultArtifact(
+                    title=f"HOG Match — {Path(target_path).name}",
+                    image=output,
+                    kind="figure",
+                    subtitle=f"{method}: {score:.4f} at ({x}, {y})",
+                    promotable=True,
+                ),
+            ),
+            legend=(LegendItem("Best HOG match", "#EF4444"),),
+            highlights={
+                "Method": method,
+                "Score": f"{score:.4f}",
+                "Position": f"({x}, {y})",
+            },
             details={
                 "Operation": "HOG detection",
                 "Target": Path(target_path).name,
                 "Comparison method": method,
-                "Score": score,
+                "Score": f"{score:.4f}",
                 "Position (x, y)": (x, y),
                 "Window size": reference.size,
                 "Search step": step_size,
@@ -334,3 +290,9 @@ class HOGDetectionTool(ForensicsTool):
                 "Output mode": output.mode,
             },
         )
+
+    def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
+        params = self.collect_params(parent, document)
+        if params is None:
+            return None
+        return self.execute(document, params)

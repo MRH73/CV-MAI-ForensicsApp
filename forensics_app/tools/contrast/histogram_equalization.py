@@ -16,8 +16,9 @@ class HistogramEqualizationTool(ForensicsTool):
     """Tool that performs histogram equalization."""
 
     tool_id = "histogram_equalization"
-    title = "Histogram Equalization"
-    category = "Contrast"
+    title = "Histogram equalization"
+    category = "Tone & Contrast"
+    tool_kind = "transform"
     description = "Enhances image contrast using histogram equalization."
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
