@@ -7,7 +7,11 @@ detail size to sharpen, while amount controls how strongly those details show.
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+
+from forensics_app.ui.dialogs import FieldSpec, ToolFormDialog
+
+
+
 
 import numpy as np
 from PIL import Image
@@ -17,64 +21,16 @@ from forensics_app.core import ImageDocument
 from forensics_app.tools.base import ForensicsTool, ToolResult
 
 
-class _ImageSharpeningDialog(simpledialog.Dialog):
+class _ImageSharpeningDialog:
     def __init__(self, parent: tk.Misc) -> None:
-        self.radius: tk.StringVar
-        self.amount: tk.StringVar
-        self.result: tuple[float, float] | None = None
-
-        super().__init__(parent, title="Image sharpening")
-
-    def body(self, master: tk.Misc) -> tk.Widget:
-        self.radius = tk.StringVar(value="1.0")
-        self.amount = tk.StringVar(value="1.0")
-        frame = ttk.Frame(master, padding=10)
-        frame.pack(fill="both", expand=True)
-
-        # Radius controls how far from each pixel the blur looks for sharp details.
-        ttk.Label(frame, text="Radius (0.1-5.0):").grid(
-            row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.radius, width=10).grid(
-            row=0, column=1, sticky="w", pady=(0, 10)
-        )
-
-        # Amount controls how strongly the sharp details are added back to the image.
-        ttk.Label(frame, text="Amount (0.0-5.0):").grid(
-            row=1, column=0, sticky="w", padx=(0, 10)
-        )
-        ttk.Entry(frame, textvariable=self.amount, width=10).grid(
-            row=1, column=1, sticky="w"
-        )
-
-        return frame
-
-    def validate(self) -> bool:
-        try:
-            radius = float(self.radius.get())
-            amount = float(self.amount.get())
-
-            if not 0.1 <= radius <= 5.0 or not 0.0 <= amount <= 5.0:
-                raise ValueError
-        except ValueError:
-            messagebox.showinfo(
-                "Invalid input",
-                "Radius must be between 0.1 and 5.0.\n"
-                "Amount must be between 0.0 and 5.0.",
-                parent=self,
-            )
-            return False
-
-        return True
-
-    def apply(self) -> None:
-        self.result = (float(self.radius.get()), float(self.amount.get()))
-
+        dialog = ToolFormDialog(parent, "Unsharp mask (Sharpen)", [FieldSpec("radius", "Radius", "float", default="1.0", min_val=0.1, max_val=5.0), FieldSpec("amount", "Amount", "float", default="1.0", min_val=0.0, max_val=5.0)])
+        self.result = (dialog.result["radius"], dialog.result["amount"]) if dialog.result else None
 
 class ImageSharpeningTool(ForensicsTool):
     tool_id = "image_sharpening"
-    title = "Image sharpening"
-    category = "Sharpening"
+    title = "Unsharp mask (Sharpen)"
+    category = "Filtering & Edges"
+    tool_kind = "transform"
     description = "Sharpen the working image with configurable radius and amount."
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:

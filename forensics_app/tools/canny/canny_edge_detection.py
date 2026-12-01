@@ -16,15 +16,16 @@ from .canny_ui import CannyDialog
 
 class CannyEdgeDetectionTool(ForensicsTool):
     tool_id = "canny_edge_detection"
-    title = "Canny edge detection"
-    category = "Edges"
+    title = "Canny edges"
+    category = "Filtering & Edges"
+    tool_kind = "transform"
     description = "Find image edges with configurable thresholds and smoothing."
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult | None:
         # MainWindow checks that an image is loaded before running this tool.
         assert document.current is not None
 
-        dialog = CannyDialog(parent)
+        dialog = CannyDialog(parent, title="Canny edge detection")
 
         if dialog.result is None:
             return None

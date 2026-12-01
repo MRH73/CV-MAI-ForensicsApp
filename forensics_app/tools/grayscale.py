@@ -13,7 +13,9 @@ from .base import ForensicsTool, ToolResult
 class GrayscaleTool(ForensicsTool):
     tool_id = "grayscale"
     title = "Convert to grayscale"
-    category = "Starter tools"
+    category = "Inspection & Color"
+    tool_kind = "transform"
+    keywords = ("luma", "monochrome", "8-bit")
     description = "Convert the working image to an 8-bit grayscale image."
 
     def run(self, parent: tk.Misc, document: ImageDocument) -> ToolResult:
