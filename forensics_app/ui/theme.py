@@ -17,8 +17,9 @@ COLORS: dict[str, str] = {
     "text_primary": "#E7E7E7",
     "text_secondary": "#B0B0B0",
     "text_muted": "#777777",
-    "accent_primary": "#A6A6A6",
-    "accent_hover": "#858585",
+    # Keep white text readable on primary controls (WCAG AA contrast).
+    "accent_primary": "#6F6F6F",
+    "accent_hover": "#5A5A5A",
     "success": "#22C55E",
     "warning": "#F59E0B",
     "danger": "#EF4444",
@@ -113,6 +114,36 @@ def apply_theme(root: tk.Tk | tk.Toplevel) -> dict[str, Any]:
     style.configure("Toolbar.TFrame", background=COLORS["bg_surface"])
 
     # Buttons
+    style.configure(
+        "TButton",
+        background=COLORS["bg_elevated"],
+        foreground=COLORS["text_primary"],
+        font=fonts["body"],
+        bordercolor=COLORS["border_subtle"],
+        lightcolor=COLORS["bg_elevated"],
+        darkcolor=COLORS["bg_elevated"],
+        focuscolor=COLORS["accent_primary"],
+        relief="solid",
+        borderwidth=1,
+        padding=(10, 6),
+    )
+    style.map(
+        "TButton",
+        background=[
+            ("disabled", COLORS["bg_surface"]),
+            ("pressed", COLORS["bg_hover"]),
+            ("active", COLORS["bg_hover"]),
+        ],
+        foreground=[
+            ("disabled", COLORS["text_muted"]),
+            ("active", COLORS["text_primary"]),
+        ],
+        bordercolor=[
+            ("disabled", COLORS["border_subtle"]),
+            ("active", COLORS["accent_primary"]),
+        ],
+    )
+
     style.configure(
         "Primary.TButton",
         background=COLORS["accent_primary"],
@@ -352,6 +383,16 @@ def apply_theme(root: tk.Tk | tk.Toplevel) -> dict[str, Any]:
         arrowcolor=[
             ("disabled", COLORS["text_muted"]),
             ("active", COLORS["text_primary"]),
+        ],
+        selectbackground=[
+            ("disabled", COLORS["bg_surface"]),
+            ("readonly", COLORS["accent_primary"]),
+            ("focus", COLORS["accent_primary"]),
+        ],
+        selectforeground=[
+            ("disabled", COLORS["text_muted"]),
+            ("readonly", "#FFFFFF"),
+            ("focus", "#FFFFFF"),
         ],
         bordercolor=[("focus", COLORS["accent_primary"])],
     )

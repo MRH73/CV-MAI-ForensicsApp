@@ -70,20 +70,20 @@ class _FakeRoot:
 class ThemeTests(unittest.TestCase):
     def test_colors_exact_contract(self) -> None:
         expected = {
-            "bg_canvas": "#14171C",
-            "bg_surface": "#1C2026",
-            "bg_elevated": "#242933",
-            "bg_hover": "#2D3440",
-            "border_subtle": "#303642",
-            "text_primary": "#E6EAF0",
-            "text_secondary": "#9AA4B2",
-            "text_muted": "#636D7A",
-            "accent_primary": "#3B82F6",
-            "accent_hover": "#2563EB",
+            "bg_canvas": "#171717",
+            "bg_surface": "#202020",
+            "bg_elevated": "#2A2A2A",
+            "bg_hover": "#383838",
+            "border_subtle": "#414141",
+            "text_primary": "#E7E7E7",
+            "text_secondary": "#B0B0B0",
+            "text_muted": "#777777",
+            "accent_primary": "#6F6F6F",
+            "accent_hover": "#5A5A5A",
             "success": "#22C55E",
             "warning": "#F59E0B",
             "danger": "#EF4444",
-            "info": "#38BDF8",
+            "info": "#B8B8B8",
         }
         self.assertEqual(COLORS, expected)
 
